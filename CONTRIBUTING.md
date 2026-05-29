@@ -189,6 +189,7 @@ For changes that affect agent behaviour, run an end-to-end with `--dry-run` agai
 
 ## Conventions
 
+- The default branch is `master`. Open PRs against `master`.
 - Run `npm run typecheck` before committing.
 - `noUncheckedIndexedAccess` is on — handle `undefined` from index lookups explicitly.
 - Locale files must be valid JSON with an object at the root; loaders also accept `allowTrailingComma`.
