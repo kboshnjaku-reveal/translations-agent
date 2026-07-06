@@ -11,8 +11,8 @@ No Node required — just Podman (or Docker).
 **Step 1 — clone and build the image:**
 
 ```bash
-git clone https://github.com/kboshnjaku-reveal/translations-agent
-cd translations-agent
+git clone git@github.com:logikcull/translation-agent
+cd translation-agent
 podman build -t translations-agent .
 ```
 
@@ -65,8 +65,8 @@ The agent prompts for confirmation before writing anything. Pass `--yes` to skip
 Clone the repo and build the image once:
 
 ```bash
-git clone https://github.com/kboshnjaku-reveal/translations-agent
-cd translations-agent
+git clone git@github.com:logikcull/translation-agent
+cd translation-agent
 podman build -t translations-agent .
 ```
 
