@@ -14,6 +14,8 @@ cp .env.example .env
 # set one API key
 ```
 
+Instead of an `ANTHROPIC_API_KEY`, you can use the Anthropic provider through Amazon Bedrock: set `CLAUDE_CODE_USE_BEDROCK=1` plus AWS credentials and `AWS_REGION`, and pass a Bedrock model id via `--model` or `ANTHROPIC_MODEL` (default: `us.anthropic.claude-sonnet-4-5-20250929-v1:0`). See [README.md § Providers](README.md#providers).
+
 Alternatively, build the container image and skip the Node install entirely:
 
 ```bash
@@ -61,7 +63,8 @@ translations-agent/
 │   ├── tools.ts            Re-export shim — delegates to tools-openai.ts or tools-anthropic.ts
 │   ├── tools-core.ts       Shared handler logic + type definitions (Task, Update, ReportStats, HTML types)
 │   ├── tools-openai.ts     OpenAI tool builder (Zod schemas + @openai/agents tool() wrappers)
-│   ├── tools-anthropic.ts  Anthropic tool builder (createSdkMcpServer)
+│   ├── tools-anthropic.ts  Anthropic tool builder — exports makeServer(), a factory that
+│   │                       creates a fresh MCP server instance per query() session
 │   ├── system-prompt.ts    buildGroupSystemPrompt (active) + buildSystemPrompt (legacy)
 │   ├── repository.ts       Scans the repo for locale bundles
 │   ├── git.ts              Computes changed source-locale keys via simple-git
@@ -80,6 +83,7 @@ translations-agent/
 │   └── checkpoint.ts       loadCheckpoint, saveCheckpoint, deleteCheckpoint, isCheckpointValid
 ├── prompts/                Markdown templates composed into the system prompt
 ├── data/                   Static glossary seed and per-locale rules
+├── docs/                   Postmortems and design notes
 ├── scripts/                Build helpers and smoke tests
 ├── test/
 │   ├── lib/                Unit tests for all lib/ modules
@@ -93,6 +97,9 @@ See [CLAUDE.md](CLAUDE.md) for the file-by-file map of every export and the key 
 
 ## How a run works (short version)
 
+**⚠️ Git tracking requirement:** The `detectChangedKeys` function in `agent/git.ts` diffs the working tree against `HEAD`. For the agent to see changes, the source locale file must be **committed to git**. Changes in the working tree but not committed are ignored (or treated as a new file if untracked). This is intentional — it ties change detection to git history, not transient file state. For container users, this means mounting a repo with uncommitted changes will result in zero or partial key detection.
+
+
 1. **Pre-flight** (deterministic, no AI):
    - `repository.scanRepository` finds locale bundles by globbing for `**/locales|i18n|translations|messages/**/*.json`.
    - `git.detectChangedKeys` diffs each source locale file against `HEAD` and emits `{keyPath, oldValue, newValue, status}` per change.
@@ -102,13 +109,14 @@ See [CLAUDE.md](CLAUDE.md) for the file-by-file map of every export and the key 
 
 2. **Per-group agent loop** (one `run()` / `query()` call per key group):
    - `index.ts` calls `handlers.nextKeyGroup()` directly to get the next group.
-   - A fresh AI agent is spawned for that group with only `commit_bundle` available (`maxTurns: 5`).
+   - A fresh AI agent is spawned for that group with only `commit_bundle` available (`maxTurns: 5`). On the Anthropic path, each session also gets a **fresh MCP server instance** from `makeServer()` and a per-session `AbortController` that tears the CLI subprocess down deterministically.
    - The group payload (normalized text, placeholders, domain, per-locale rules + translation memory) is passed in the prompt.
    - The agent translates all M locales in one reasoning turn and calls `commit_bundle` once.
    - `commit_bundle` runs server-side placeholder + locale validation, scores confidence, and writes atomically.
-   - After `commit_bundle`, the group is recorded in the checkpoint and the loop advances.
+   - After `commit_bundle`, the group is recorded in the checkpoint and the loop advances. Group success is judged by the server-side `onGroupCommitted` signal, never by what the agent claims.
+   - On the Anthropic path, a group whose commit never lands (stall, SDK error, per-turn timeout) is retried once (`GROUP_MAX_ATTEMPTS = 2`). If it still fails, it is recorded as a failed group instead of being silently skipped. (The OpenAI path does not yet have this retry loop.)
 
-3. **Termination:** when `handlers.nextKeyGroup()` returns `{group: null}`, `index.ts` calls `handlers.emitReport()` directly and exits.
+3. **Termination:** when `handlers.nextKeyGroup()` returns `{group: null}`, `index.ts` calls `handlers.emitReport()` directly and exits. If any groups failed, they are listed in a `FAILED (not translated)` report section, the checkpoint is kept (so a re-run retries only those groups), and the process exits with code 3.
 
 ---
 
@@ -185,6 +193,10 @@ Unit tests live in `test/lib/` and cover every `lib/` module. Integration tests 
 
 For changes that affect agent behaviour, run an end-to-end with `--dry-run` against a representative repo and inspect the report.
 
+### Debugging agent sessions
+
+Set `DEBUG_TRACE=1` to pass `--debug` to the Claude CLI subprocess and stream its stderr back (prefixed `[sdk]`). This is the fastest way to see what a stalled Anthropic session is actually doing — MCP handshake, tool dispatch, model requests. [docs/postmortem-alternating-group-stall.md](docs/postmortem-alternating-group-stall.md) is a worked example of diagnosing a session-level bug this way.
+
 ---
 
 ## Conventions
@@ -194,4 +206,6 @@ For changes that affect agent behaviour, run an end-to-end with `--dry-run` agai
 - `noUncheckedIndexedAccess` is on — handle `undefined` from index lookups explicitly.
 - Locale files must be valid JSON with an object at the root; loaders also accept `allowTrailingComma`.
 - New code that persists to locale files must go through `commit_bundle` / `commitBundleUpdates` — never call `fs.writeFile` on a locale path directly.
+- Never share one in-process MCP server instance across `query()` sessions. Each Anthropic session must get a fresh instance from `makeServer()`; a shared instance lets one session's deferred teardown detach the server from the next session's transport and silently drop MCP responses. See [docs/postmortem-alternating-group-stall.md](docs/postmortem-alternating-group-stall.md).
+- A key group that fails to commit must surface as a failure (report section + non-zero exit), never as a silent skip.
 - Keep prompt edits separate from code edits in PRs so reviewers can audit each independently.

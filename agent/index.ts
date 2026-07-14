@@ -95,11 +95,14 @@ Options:
                               is skipped and the glossary translation is used directly (score 100%).
   --help, -h                  Show this help message
 
-Provider selection (set one key in your .env or environment):
-  OPENAI_API_KEY              Uses OpenAI agents SDK (gpt-4o)
+Provider selection (set one in your .env or environment):
+  OPENAI_API_KEY              Uses OpenAI agents SDK (gpt-4o-mini)
   ANTHROPIC_API_KEY           Uses Anthropic Claude agent SDK (claude-opus-4-7)
+  CLAUDE_CODE_USE_BEDROCK=1   Uses Anthropic Claude agent SDK via Amazon Bedrock.
+                              Requires AWS credentials + AWS_REGION. Pass a Bedrock
+                              model id via --model or ANTHROPIC_MODEL.
 
-If both keys are set, the agent will ask which provider to use at startup.
+If more than one is set, the agent will ask which provider to use at startup.
 
 The agent must be run inside a git repository. It detects changed source-locale keys
 and translates them into target locale files in the same directory.`);
@@ -107,13 +110,23 @@ and translates them into target locale files in the same directory.`);
 
 // ── Provider detection ─────────────────────────────────────────────────────────
 
+// Amazon Bedrock authenticates the Anthropic Claude Agent SDK via AWS
+// credentials instead of an ANTHROPIC_API_KEY. When CLAUDE_CODE_USE_BEDROCK is
+// set, the SDK routes model calls through Bedrock using the standard AWS
+// credential chain (env vars, shared profile, SSO).
+function isUsingBedrock(): boolean {
+  const v = process.env.CLAUDE_CODE_USE_BEDROCK?.trim().toLowerCase();
+  return v === "1" || v === "true";
+}
+
 async function detectProvider(): Promise<Provider> {
   const hasOpenAI = !!(process.env.OPENAI_API_KEY?.trim());
   const hasAnthropic = !!(process.env.ANTHROPIC_API_KEY?.trim());
+  const usingBedrock = isUsingBedrock();
 
-  if (hasOpenAI && hasAnthropic) return askProviderChoice();
+  if (hasOpenAI && (hasAnthropic || usingBedrock)) return askProviderChoice();
   if (hasOpenAI) return "openai";
-  if (hasAnthropic) return "anthropic";
+  if (hasAnthropic || usingBedrock) return "anthropic";
 
   console.error(`
 ERROR: No API key found.
@@ -122,6 +135,9 @@ Set one of the following in your .env file or environment:
 
   OPENAI_API_KEY=<key>       → uses OpenAI agents SDK  (default model: gpt-4o-mini)
   ANTHROPIC_API_KEY=<key>    → uses Anthropic Claude SDK (default model: claude-opus-4-7)
+  CLAUDE_CODE_USE_BEDROCK=1  → uses Anthropic Claude SDK via Amazon Bedrock
+                               (also set AWS credentials + AWS_REGION; pass a
+                                Bedrock model id with --model or ANTHROPIC_MODEL)
 `);
   process.exit(1);
 }
@@ -204,103 +220,152 @@ async function runOpenAIGroup(opts: {
 
 // ── Anthropic per-group execution ──────────────────────────────────────────────
 
+type GroupRunOutcome = {
+  usage: TokenUsage;
+  // Reason the session ended without a (visible) successful commit; null when
+  // the run looked healthy. The outer loop decides actual success from the
+  // server-side onGroupCommitted signal, not from this field.
+  failure: string | null;
+};
+
 async function runAnthropicGroup(opts: {
   model: string;
   systemPrompt: string;
   group: object;
-  server: import("@anthropic-ai/claude-agent-sdk").McpSdkServerConfigWithInstance;
+  makeServer: () => import("@anthropic-ai/claude-agent-sdk").McpSdkServerConfigWithInstance;
   quiet: boolean;
-}): Promise<TokenUsage> {
+}): Promise<GroupRunOutcome> {
   const { query } = await import("@anthropic-ai/claude-agent-sdk");
 
   const prompt = `Translate this group:\n\n${JSON.stringify(opts.group, null, 2)}`;
+
+  // Aborting kills the CLI subprocess and closes its transport, so a stalled
+  // or finished session can never linger and interfere with later groups.
+  const abortController = new AbortController();
 
   const q = query({
     prompt,
     options: {
       model: opts.model,
       systemPrompt: opts.systemPrompt,
-      mcpServers: { localizer: opts.server },
+      // Fresh MCP server instance per session — see buildAnthropicServer.
+      mcpServers: { localizer: opts.makeServer() },
       allowedTools: ["mcp__localizer__commit_bundle"],
       tools: [],
       maxTurns: 5,
+      abortController,
+      ...(process.env.DEBUG_TRACE
+        ? {
+            extraArgs: { debug: null },
+            stderr: (data: string) => process.stderr.write(`  [sdk] ${data}\n`),
+          }
+        : {}),
     },
   });
 
   const out = opts.quiet ? () => {} : (s: string) => process.stdout.write(s);
   const usage: TokenUsage = { inputTokens: 0, outputTokens: 0 };
 
-  // Manual iterator with a per-turn timeout + heartbeat. The Anthropic agent
-  // SDK can stall after a tool-call result (waiting for the model's closing
-  // text). Racing iter.next() against a timeout lets us move on.
+  // Manual iterator with a per-turn timeout + heartbeat, so a wedged session
+  // cannot stall the whole run. A pre-commit timeout is a FAILURE the caller
+  // must handle (retry / report), never a silent skip.
   const TURN_TIMEOUT_MS = 30_000;
+  // Once commit_bundle has run, the group's translation work is already done and
+  // persisted. The SDK often stalls here waiting for a closing assistant message
+  // that never comes, so don't burn the full turn timeout on it — wait only
+  // briefly for any trailing result, then move on to the next group.
+  const POST_COMMIT_TIMEOUT_MS = 8_000;
   const HEARTBEAT_MS = 5_000;
   const iter = q[Symbol.asyncIterator]();
   let commitBundleCalled = false;
+  let failure: string | null = null;
 
-  while (true) {
-    let timeoutId: ReturnType<typeof setTimeout> | undefined;
-    let heartbeatId: ReturnType<typeof setInterval> | undefined;
-    let iterResult: IteratorResult<unknown>;
-    const turnStart = Date.now();
+  try {
+    while (true) {
+      let timeoutId: ReturnType<typeof setTimeout> | undefined;
+      let heartbeatId: ReturnType<typeof setInterval> | undefined;
+      let iterResult: IteratorResult<unknown>;
+      const turnStart = Date.now();
+      const turnTimeout = commitBundleCalled ? POST_COMMIT_TIMEOUT_MS : TURN_TIMEOUT_MS;
 
-    try {
-      heartbeatId = setInterval(() => {
-        const elapsed = Math.round((Date.now() - turnStart) / 1000);
-        const ctx = commitBundleCalled ? " after commit_bundle" : "";
-        process.stderr.write(`  [waiting for agent${ctx}… ${elapsed}s]\n`);
-      }, HEARTBEAT_MS);
+      try {
+        heartbeatId = setInterval(() => {
+          const elapsed = Math.round((Date.now() - turnStart) / 1000);
+          const ctx = commitBundleCalled ? " after commit_bundle" : "";
+          process.stderr.write(`  [waiting for agent${ctx}… ${elapsed}s]\n`);
+        }, HEARTBEAT_MS);
 
-      iterResult = await Promise.race([
-        iter.next(),
-        new Promise<never>((_, reject) => {
-          timeoutId = setTimeout(
-            () => reject(new Error("agent turn timeout")),
-            TURN_TIMEOUT_MS,
-          );
-        }),
-      ]);
-    } catch (e) {
-      if ((e as Error).message === "agent turn timeout") {
-        process.stderr.write(`  [agent turn timed out after ${TURN_TIMEOUT_MS / 1000}s — proceeding]\n`);
-        iter.return?.().catch(() => {});
+        iterResult = await Promise.race([
+          iter.next(),
+          new Promise<never>((_, reject) => {
+            timeoutId = setTimeout(
+              () => reject(new Error("agent turn timeout")),
+              turnTimeout,
+            );
+          }),
+        ]);
+      } catch (e) {
+        if ((e as Error).message === "agent turn timeout") {
+          if (commitBundleCalled) {
+            process.stderr.write(`  [agent turn wrapped up after ${turnTimeout / 1000}s — proceeding]\n`);
+          } else {
+            process.stderr.write(`  [agent turn timed out after ${turnTimeout / 1000}s]\n`);
+            failure = `turn timed out after ${turnTimeout / 1000}s without commit_bundle`;
+          }
+          break;
+        }
+        // SDK/transport error (e.g. process died). Surface it to the caller
+        // instead of crashing the whole run; other groups can still proceed.
+        failure = (e as Error).message;
+        break;
+      } finally {
+        if (timeoutId !== undefined) clearTimeout(timeoutId);
+        if (heartbeatId !== undefined) clearInterval(heartbeatId);
+      }
+
+      if (iterResult.done) break;
+
+      const message = iterResult.value as { type: string; message?: unknown; subtype?: string };
+      if (message.type === "assistant") {
+        const blocks = (message.message as { content: Array<{ type: string; text?: string; name?: string }> }).content;
+        for (const block of blocks) {
+          if (block.type === "text" && block.text) out(block.text);
+          else if (block.type === "tool_use" && block.name) {
+            out(`  → [tool] ${block.name}\n`);
+            if (block.name === "mcp__localizer__commit_bundle") commitBundleCalled = true;
+          }
+        }
+      } else if (message.type === "result") {
+        const r = message as any;
+        const u = r.usage ?? {};
+        const inputTokens =
+          (u.input_tokens ?? 0) +
+          (u.cache_creation_input_tokens ?? 0);
+        const outputTokens = u.output_tokens ?? 0;
+        usage.inputTokens += inputTokens;
+        usage.outputTokens += outputTokens;
+        if (message.subtype !== "success") {
+          console.error(`\nAgent ended with: ${message.subtype}`);
+          if (!commitBundleCalled) failure = `agent ended with ${message.subtype}`;
+        }
         break;
       }
-      throw e;
-    } finally {
-      if (timeoutId !== undefined) clearTimeout(timeoutId);
-      if (heartbeatId !== undefined) clearInterval(heartbeatId);
     }
-
-    if (iterResult.done) break;
-
-    const message = iterResult.value as { type: string; message?: unknown; subtype?: string };
-    if (message.type === "assistant") {
-      const blocks = (message.message as { content: Array<{ type: string; text?: string; name?: string }> }).content;
-      for (const block of blocks) {
-        if (block.type === "text" && block.text) out(block.text);
-        else if (block.type === "tool_use" && block.name) {
-          out(`  → [tool] ${block.name}\n`);
-          if (block.name === "mcp__localizer__commit_bundle") commitBundleCalled = true;
-        }
-      }
-    } else if (message.type === "result") {
-      const r = message as any;
-      const u = r.usage ?? {};
-      const inputTokens =
-        (u.input_tokens ?? 0) +
-        (u.cache_creation_input_tokens ?? 0);
-      const outputTokens = u.output_tokens ?? 0;
-      usage.inputTokens += inputTokens;
-      usage.outputTokens += outputTokens;
-      if (message.subtype !== "success") {
-        console.error(`\nAgent ended with: ${message.subtype}`);
-      }
-      break;
-    }
+  } finally {
+    // Tear the session down deterministically: abort kills the subprocess and
+    // closes the transport (the SDK's iterator return() alone does neither —
+    // readSdkMessages has no cleanup, so a leaked session's late teardown used
+    // to detach the shared MCP server from the NEXT session's transport).
+    abortController.abort();
+    // Let the generator settle, but never hang on it: its pending next() may
+    // only resolve once the killed subprocess's streams close.
+    await Promise.race([
+      Promise.resolve(iter.return?.()).catch(() => {}),
+      new Promise((resolve) => setTimeout(resolve, 2_000)),
+    ]);
   }
 
-  return usage;
+  return { usage, failure };
 }
 
 // ── Token usage ledger ────────────────────────────────────────────────────────
@@ -330,7 +395,9 @@ async function updateTokenLedger(root: string, run: TokenUsage): Promise<UsageLe
 
 // ── Report ─────────────────────────────────────────────────────────────────────
 
-function printReport(r: ReportStats) {
+type FailedGroup = { bundleId: string; keyPath: string; locales: string[]; reason: string };
+
+function printReport(r: ReportStats, failedGroups: FailedGroup[] = []) {
   console.log(`\nLocalization Agent Complete\n`);
   console.log(`Detected:`);
   console.log(`- ${r.detectedBundles} bundle${r.detectedBundles === 1 ? "" : "s"}`);
@@ -347,8 +414,16 @@ function printReport(r: ReportStats) {
     for (const k of r.reviewKeys)
       console.log(`- ${k.bundle}/${k.locale}: ${k.keyPath}${k.reason ? ` (${k.reason})` : ""}`);
   }
-  console.log(`\nExecution finished successfully.`);
-  console.log(`Run the agent again after future repository changes.`);
+  if (failedGroups.length > 0) {
+    console.log(`\nFAILED (not translated):`);
+    for (const f of failedGroups)
+      console.log(`- ${f.bundleId}: ${f.keyPath} × [${f.locales.join(", ")}] — ${f.reason}`);
+    console.log(`\nExecution finished with ${failedGroups.length} FAILED key group(s).`);
+    console.log(`Re-run the agent to retry the failed groups.`);
+  } else {
+    console.log(`\nExecution finished successfully.`);
+    console.log(`Run the agent again after future repository changes.`);
+  }
 }
 
 // ── Glossary bypass helper ─────────────────────────────────────────────────────
@@ -385,7 +460,14 @@ async function main() {
     : (msg: string) => process.stdout.write(msg + "\n");
 
   const provider = await detectProvider();
-  const model = cli.model ?? (provider === "openai" ? "gpt-4o-mini" : "claude-opus-4-7");
+  // On Bedrock the model must be a Bedrock model / inference-profile id, not a
+  // bare Anthropic alias. Precedence: --model > ANTHROPIC_MODEL env > default.
+  const DEFAULT_BEDROCK_MODEL = "us.anthropic.claude-sonnet-4-5-20250929-v1:0";
+  const anthropicDefault = isUsingBedrock() ? DEFAULT_BEDROCK_MODEL : "claude-opus-4-7";
+  const model =
+    cli.model ??
+    process.env.ANTHROPIC_MODEL ??
+    (provider === "openai" ? "gpt-4o-mini" : anthropicDefault);
 
   info(`translations-agent  [provider: ${provider}, model: ${model}${cli.dryRun ? ", DRY-RUN" : ""}]`);
   info(`Root: ${cli.root}`);
@@ -521,6 +603,12 @@ async function main() {
   const localeRules = JSON.parse(localeRulesRaw) as Record<string, unknown>;
 
   let finalReport: ReportStats | null = null;
+  // Server-side commit signal per key group ("bundleId::keyPath"). This — not
+  // anything the agent says — is the source of truth for group success.
+  const committedGroups = new Set<string>();
+  // Groups that never committed after all attempts. A non-empty list means the
+  // run must exit non-zero: a dropped key group is a failure, never a skip.
+  const failedGroups: Array<{ bundleId: string; keyPath: string; locales: string[]; reason: string }> = [];
   const webSearchByTaskId = new Map<string, HtmlWebSearchEvent[]>();
   const fallbackWebSearchEvents: HtmlWebSearchEvent[] = [];
   const commonDeps = {
@@ -545,12 +633,13 @@ async function main() {
     resolvedFromGlossary: glossary.length > 0 ? new Set<string>() : undefined,
     // Route MCP handler logs through `info` so they respect --json mode.
     log: (msg: string) => info(`  ${msg}`),
-    onGroupCommitted: checkpoint
-      ? async (bundleId: string, keyPath: string) => {
-          checkpoint!.completed.push({ bundleId, keyPath });
-          await saveCheckpoint(cli.root, checkpoint!);
-        }
-      : undefined,
+    onGroupCommitted: async (bundleId: string, keyPath: string) => {
+      committedGroups.add(`${bundleId}::${keyPath}`);
+      if (checkpoint) {
+        checkpoint.completed.push({ bundleId, keyPath });
+        await saveCheckpoint(cli.root, checkpoint);
+      }
+    },
   };
 
   // Build group preview: collapse the cartesian work queue back into the
@@ -610,7 +699,8 @@ async function main() {
     info(`→ Building report…`);
     await handlers.emitReport();
   } else {
-    const { server, handlers } = buildAnthropicServer(commonDeps);
+    const { makeServer, handlers } = buildAnthropicServer(commonDeps);
+    const GROUP_MAX_ATTEMPTS = 2;
     let groupNum = 0;
     while (true) {
       const { group } = JSON.parse(await handlers.nextKeyGroup()) as { group: (KeyGroupResponse & { newValue: string }) | null };
@@ -636,9 +726,27 @@ async function main() {
       }
 
       info(`  [group ${groupNum}/${groupCount}] translating…`);
-      const usage = await runAnthropicGroup({ model, systemPrompt: groupSystemPrompt, group, server, quiet: cli.json });
-      tokenUsage.inputTokens += usage.inputTokens;
-      tokenUsage.outputTokens += usage.outputTokens;
+      const groupKey = `${group.bundleId}::${group.keyPath}`;
+      let lastFailure = "agent finished without calling commit_bundle";
+      for (let attempt = 1; attempt <= GROUP_MAX_ATTEMPTS; attempt++) {
+        if (attempt > 1) {
+          info(`  [group ${groupNum}/${groupCount}] retrying (attempt ${attempt}/${GROUP_MAX_ATTEMPTS})…`);
+        }
+        const { usage, failure } = await runAnthropicGroup({ model, systemPrompt: groupSystemPrompt, group, makeServer, quiet: cli.json });
+        tokenUsage.inputTokens += usage.inputTokens;
+        tokenUsage.outputTokens += usage.outputTokens;
+        if (committedGroups.has(groupKey)) break;
+        lastFailure = failure ?? lastFailure;
+        info(`  [group ${groupNum}/${groupCount}] attempt ${attempt}/${GROUP_MAX_ATTEMPTS} failed: ${lastFailure}`);
+      }
+      if (!committedGroups.has(groupKey)) {
+        failedGroups.push({
+          bundleId: group.bundleId,
+          keyPath: group.keyPath,
+          locales: group.locales.map((l) => l.targetLocale),
+          reason: lastFailure,
+        });
+      }
     }
     info(`\n→ Running deferred web searches…`);
     await handlers.flushWebSearches();
@@ -647,17 +755,20 @@ async function main() {
   }
 
   if (finalReport) {
-    // Delete the checkpoint on successful completion so a subsequent run
-    // starts fresh rather than finding an empty (fully-completed) checkpoint.
-    if (!cli.dryRun) {
+    const report: ReportStats = finalReport;
+    // Delete the checkpoint only when every group committed. On partial
+    // failure the checkpoint stays, so a re-run retries just the failed
+    // groups instead of starting over.
+    if (!cli.dryRun && failedGroups.length === 0) {
       await deleteCheckpoint(cli.root);
     }
 
     if (cli.json) {
       // The single piece of content that goes to stdout in JSON mode.
-      process.stdout.write(JSON.stringify(finalReport, null, 2) + "\n");
+      const jsonOut = failedGroups.length > 0 ? { ...report, failedGroups } : report;
+      process.stdout.write(JSON.stringify(jsonOut, null, 2) + "\n");
     } else {
-      printReport(finalReport);
+      printReport(report, failedGroups);
       const ledger = await updateTokenLedger(cli.root, tokenUsage);
       info(`\nToken usage (this run):  ${tokenUsage.inputTokens.toLocaleString()} in / ${tokenUsage.outputTokens.toLocaleString()} out`);
       info(`Token usage (all runs):  ${ledger.totalInputTokens.toLocaleString()} in / ${ledger.totalOutputTokens.toLocaleString()} out  (${ledger.runs} run${ledger.runs === 1 ? "" : "s"})`);
@@ -668,13 +779,18 @@ async function main() {
 
     if (cli.htmlReport) {
       try {
-        const htmlReportPath = await writeHtmlReport(cli.root, finalReport);
+        const htmlReportPath = await writeHtmlReport(cli.root, report);
         info(`HTML report: ${htmlReportPath}`);
       } catch (e) {
         console.error(`Failed to write HTML report: ${(e as Error).message}`);
       }
     }
 
+    if (failedGroups.length > 0) {
+      console.error(`\nERROR: ${failedGroups.length} key group(s) failed and were NOT translated (see FAILED section above).`);
+      console.error(`Progress is checkpointed — re-run the agent to retry only the failed groups.`);
+      process.exit(3);
+    }
     process.exit(0);
   }
 

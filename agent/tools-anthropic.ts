@@ -65,11 +65,16 @@ export function buildAnthropicServer(deps: ServerDeps) {
 
   const toolNames = allTools.map((t) => `mcp__localizer__${t.name}`);
 
-  const server = createSdkMcpServer({
-    name: "localizer",
-    version: "0.1.0",
-    tools: allTools,
-  });
+  // An MCP server instance can only be attached to one transport at a time, so
+  // every query() session needs its own instance. Sharing one instance lets a
+  // previous session's teardown detach the server from the current session's
+  // transport, silently dropping MCP responses (initialize and tool results).
+  const makeServer = () =>
+    createSdkMcpServer({
+      name: "localizer",
+      version: "0.1.0",
+      tools: allTools,
+    });
 
-  return { server, toolNames, handlers: h };
+  return { server: makeServer(), makeServer, toolNames, handlers: h };
 }

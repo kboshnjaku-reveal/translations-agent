@@ -15,11 +15,11 @@ A Node CLI does deterministic pre-flight (scan → git-diff → flatten work que
 ### agent/
 | File | Purpose |
 |---|---|
-| [agent/index.ts](agent/index.ts) | CLI entry: flag parsing, permission prompt, pre-flight, glossary build (`--glossary`), checkpoint load/save, per-group agent loop (with glossary bypass), token ledger update, HTML report write, exit |
+| [agent/index.ts](agent/index.ts) | CLI entry: flag parsing, permission prompt, pre-flight, glossary build (`--glossary`), checkpoint load/save, per-group agent loop (with glossary bypass; on the Anthropic path also per-group retry and failed-group tracking), token ledger update, HTML report write, exit (code 3 on failed groups) |
 | [agent/tools.ts](agent/tools.ts) | Re-export shim — delegates to `tools-openai.ts` or `tools-anthropic.ts` |
 | [agent/tools-core.ts](agent/tools-core.ts) | Shared MCP handler logic (`makeHandlers(deps)`), all type definitions (`Task`, `Update`, `ReportStats`, HTML report types); `ServerDeps` includes `glossary?: GlossaryEntry[]` and `resolvedFromGlossary?: Set<string>` for the glossary bypass fast path |
 | [agent/tools-openai.ts](agent/tools-openai.ts) | `buildOpenAITools(deps)` → `{tools, toolNames, handlers, commitTool}` — wraps handlers as `@openai/agents` `tool()` objects; `index.ts` passes only `commitTool` to the agent |
-| [agent/tools-anthropic.ts](agent/tools-anthropic.ts) | `buildAnthropicServer(deps)` → `{server, toolNames, handlers}` — wraps handlers in `createSdkMcpServer()`; `index.ts` restricts `allowedTools` to `commit_bundle` only |
+| [agent/tools-anthropic.ts](agent/tools-anthropic.ts) | `buildAnthropicServer(deps)` → `{server, makeServer, toolNames, handlers}` — `makeServer()` creates a fresh `createSdkMcpServer()` instance per `query()` session (an instance can only be attached to one transport at a time); `index.ts` restricts `allowedTools` to `commit_bundle` only |
 | [agent/system-prompt.ts](agent/system-prompt.ts) | `buildGroupSystemPrompt(ctx)` — per-group prompt (role + task instruction + placement + safety); `buildSystemPrompt(ctx)` — legacy full-loop prompt (not currently used) |
 | [agent/repository.ts](agent/repository.ts) | Scans repo for locale bundles (directories containing source-locale JSON) |
 | [agent/git.ts](agent/git.ts) | `detectChangedKeys()` — compares HEAD vs. working tree via `simple-git`; `ensureCleanGitState()`, `getHeadSha()`, `isGitRepo()` |
@@ -47,6 +47,7 @@ A Node CLI does deterministic pre-flight (scan → git-diff → flatten work que
 | [data/locale-rules.json](data/locale-rules.json) | Static per-locale rules (formality, spelling, anti-patterns) + per-placement constraints |
 | [scripts/](scripts/) | `smoke-preflight.ts` (pre-flight pipeline test), `smoke-mcp.ts` (MCP handler test), `copy-assets.mjs` (build asset copy) |
 | [fixtures/sample-repo/](fixtures/sample-repo/) | Minimal git repo with locale files — used by smoke tests and integration tests |
+| [docs/](docs/) | Postmortems and design notes (e.g. `postmortem-alternating-group-stall.md` — the shared-MCP-server bug behind invariant 8) |
 | [test/lib/](test/lib/) | Unit tests for all `lib/` modules (`confidence-scorer`, `domain-classifier`, `flatten-json`, `glossary`, `locale-validator`, `placeholders`, `trace`) |
 | [test/integration/](test/integration/) | Integration tests: `locale-writer.test.ts`, `preflight.test.ts` |
 
@@ -82,6 +83,8 @@ The MCP server (`createSdkMcpServer`) and `allTools` array in the provider build
 5. **Source locale priority:** `en.json` > `en-US.json` > first English-looking file > `--source-locale` override.
 6. **Fresh agent per key group.** One `run()` (OpenAI) or `query()` (Anthropic) per key group; `maxTurns: 5`. No context leaks between groups.
 7. **Checkpoint invalidation.** If the HEAD SHA or any source file digest changes between runs, the saved checkpoint is discarded and the run starts fresh.
+8. **Fresh MCP server per Anthropic session.** Never share one in-process MCP server instance across `query()` calls — each session gets its own via `makeServer()`. A shared instance lets a previous session's deferred teardown detach the server from the current session's transport and silently drop MCP responses. See [docs/postmortem-alternating-group-stall.md](docs/postmortem-alternating-group-stall.md).
+9. **No silent group skips (Anthropic path).** `committedGroups` (fed by the server-side `onGroupCommitted` callback) is the source of truth for group success — never the agent's output. A group that fails to commit is retried once (`GROUP_MAX_ATTEMPTS = 2`); if it still fails it lands in the `FAILED (not translated)` report section, the checkpoint is kept, and the process exits with code 3.
 
 ---
 
@@ -95,12 +98,20 @@ The MCP server (`createSdkMcpServer`) and `allTools` array in the provider build
 - Default model: `gpt-4o-mini`
 
 ### Anthropic (`@anthropic-ai/claude-agent-sdk`)
-- Builder: `buildAnthropicServer(deps)` → `{server, toolNames, handlers}`
+- Builder: `buildAnthropicServer(deps)` → `{server, makeServer, toolNames, handlers}`
 - Tool names are prefixed `mcp__localizer__*` in the `toolNames` array
-- Per-group execution: `query({prompt, options: {model, systemPrompt, mcpServers: {localizer: server}, allowedTools: ["mcp__localizer__commit_bundle"], maxTurns: 5}})`
+- Per-group execution: `query({prompt, options: {model, systemPrompt, mcpServers: {localizer: makeServer()}, allowedTools: ["mcp__localizer__commit_bundle"], maxTurns: 5, abortController}})` — fresh MCP server instance per session (invariant 8); a per-session `AbortController` is aborted on every exit path to kill the CLI subprocess deterministically
+- Per-turn timeout: 30s before `commit_bundle`, 8s after (the SDK often stalls waiting for a closing assistant message once the commit has landed). A pre-commit timeout is a failure, not a skip — the outer loop retries the group once, then records it as failed (invariant 9)
 - Default model: `claude-opus-4-7`
+- Model resolution precedence: `--model` > `ANTHROPIC_MODEL` env var > default
 
-Both share `makeHandlers(deps)` from `tools-core.ts`.
+### Anthropic via Amazon Bedrock
+- Selected by `CLAUDE_CODE_USE_BEDROCK=1` (no `ANTHROPIC_API_KEY` needed) — the SDK authenticates through the standard AWS credential chain (env vars, shared profile, SSO); `AWS_REGION` must be set
+- The model must be a Bedrock model / inference-profile id, not a bare Anthropic alias
+- Default model: `us.anthropic.claude-sonnet-4-5-20250929-v1:0`
+- Runs the same Anthropic code path (`runAnthropicGroup`); only auth and model id differ
+
+Both providers share `makeHandlers(deps)` from `tools-core.ts`.
 
 ---
 
@@ -123,7 +134,7 @@ On each non-dry-run, non-`--no-resume` run:
 1. `index.ts` saves a checkpoint to `.translations-agent/state.json` before the agent loop starts. The checkpoint records the current HEAD SHA, a SHA-256 digest of each source file, and a list of completed `{bundleId, keyPath}` groups.
 2. After each successful `commit_bundle`, the `onGroupCommitted` callback appends the group to the checkpoint and re-saves it.
 3. On the next run, if the checkpoint HEAD SHA and source digests still match, completed groups are filtered out of the task list and skipped.
-4. On successful completion, the checkpoint is deleted. On a stale checkpoint (source changed), it is replaced.
+4. The checkpoint is deleted only when every group committed successfully. If any groups failed (exit code 3), it is kept so the next run retries just the failed groups. On a stale checkpoint (source changed), it is replaced.
 5. `--no-resume` skips loading the checkpoint. Progress is still saved unless `--dry-run` is also set.
 
 ---
@@ -201,9 +212,11 @@ REPO=/path/to/your-app podman-compose run --rm agent --yes
 |---|---|
 | `OPENAI_API_KEY` | Selects OpenAI provider (default model: `gpt-4o-mini`). |
 | `ANTHROPIC_API_KEY` | Selects Anthropic provider (default model: `claude-opus-4-7`). |
-| `DEBUG_TRACE=1` | Reserved for future verbose MCP tool logging — not yet wired into code |
+| `CLAUDE_CODE_USE_BEDROCK=1` | Selects the Anthropic provider via Amazon Bedrock — authenticates with AWS credentials + `AWS_REGION` instead of an API key (default model: `us.anthropic.claude-sonnet-4-5-20250929-v1:0`). |
+| `ANTHROPIC_MODEL` | Model override for the Anthropic provider. Precedence: `--model` > `ANTHROPIC_MODEL` > default. On Bedrock, must be a Bedrock model / inference-profile id. |
+| `DEBUG_TRACE=1` | Anthropic path: passes `--debug` to the Claude CLI subprocess and streams its stderr back, prefixed `[sdk]`. |
 
-If both API keys are set, the CLI prompts for a choice at startup. Copy `.env.example` → `.env` and set one key.
+If more than one provider is configured (both API keys, or an OpenAI key plus Bedrock), the CLI prompts for a choice at startup. Copy `.env.example` → `.env` and set one key.
 
 ---
 
@@ -215,7 +228,9 @@ If both API keys are set, the CLI prompts for a choice at startup. Copy `.env.ex
 | Agent only calls commit_bundle | Expected — `next_key_group` and `emit_report` are called directly by `index.ts`, not by the agent |
 | `commit_bundle` rejects everything | Server-side placeholder check is failing — a `{{var}}` was lost during translation |
 | Unexpected work queue | Work queue is printed to stdout at pre-flight end before the agent loop starts — inspect it there |
-| Provider not selected | Confirm the correct key is exported; both keys being set triggers the interactive choice prompt |
+| Provider not selected | Confirm the correct key is exported; more than one configured provider (both keys, or a key plus `CLAUDE_CODE_USE_BEDROCK=1`) triggers the interactive choice prompt |
+| Exit code 3 / `FAILED (not translated)` section | One or more key groups never committed after `GROUP_MAX_ATTEMPTS` attempts. Checkpoint is kept — re-run to retry only those groups. Set `DEBUG_TRACE=1` to see what the session was doing |
+| Agent stalls / emits nothing (Anthropic) | Set `DEBUG_TRACE=1` for SDK stderr traces. If groups fail in an alternating pattern, an MCP server instance is being shared across sessions — see [docs/postmortem-alternating-group-stall.md](docs/postmortem-alternating-group-stall.md) |
 | Checkpoint not resuming | HEAD SHA or source file contents changed since last run — checkpoint is discarded automatically |
 | `Agent finished without emitting a report` | `finalReport` was never set; check for errors in `commit_bundle` calls or agent `maxTurns` exhaustion |
 
