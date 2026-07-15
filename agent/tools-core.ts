@@ -297,13 +297,17 @@ export function makeHandlers(deps: ServerDeps): ToolHandlers {
   };
 
   const state = {
-    translatedAuto: 0,
-    flaggedForReview: 0,
+    // Final outcome per update, keyed by `${bundleId}::${keyPath}::${targetLocale}`.
+    // A review entry means flagged; null means translated automatically. A group
+    // can commit more than once (outer-loop retries), so outcomes overwrite —
+    // stats are last-commit-wins, never cumulative.
+    outcomes: new Map<string, ReportStats["reviewKeys"][number] | null>(),
     updatedFiles: new Set<string>(),
-    reviewKeys: [] as ReportStats["reviewKeys"],
     htmlGroups: new Map<string, GroupAccumulator>(),
     reportEmitted: false,
-    pendingWebSearches: [] as Array<{ taskId: string; targetLocale: string; query: string }>,
+    // Keyed by taskId so a re-committed group (outer-loop retry) replaces its
+    // queries instead of queueing duplicates — last commit's value wins.
+    pendingWebSearches: new Map<string, { taskId: string; targetLocale: string; query: string }>(),
     currentGroup: null as { bundleId: string; keyPath: string; sourceLocale: string } | null,
   };
 
@@ -515,7 +519,7 @@ export function makeHandlers(deps: ServerDeps): ToolHandlers {
             const query = source === u.value
               ? `"${u.value}" ${u.targetLocale} localization terminology`
               : `"${u.value}" translation of "${source}" ${u.targetLocale} software`;
-            state.pendingWebSearches.push({
+            state.pendingWebSearches.set(task.taskId, {
               taskId: task.taskId,
               targetLocale: u.targetLocale,
               query,
@@ -546,9 +550,9 @@ export function makeHandlers(deps: ServerDeps): ToolHandlers {
           });
         }
 
+        const outcomeKey = `${bundleId}::${u.keyPath}::${u.targetLocale}`;
         if (u.needsReview) {
-          state.flaggedForReview += 1;
-          state.reviewKeys.push({
+          state.outcomes.set(outcomeKey, {
             bundle: bundleId,
             locale: u.targetLocale,
             keyPath: u.keyPath,
@@ -558,7 +562,9 @@ export function makeHandlers(deps: ServerDeps): ToolHandlers {
           const rejected = result.rejected.find(
             (r) => r.keyPath === u.keyPath && r.targetLocale === u.targetLocale,
           );
-          if (!rejected) state.translatedAuto += 1;
+          // A rejected update was not written, so it must not flip an outcome
+          // recorded by an earlier commit — the file still holds that value.
+          if (!rejected) state.outcomes.set(outcomeKey, null);
         }
       }
 
@@ -578,9 +584,9 @@ export function makeHandlers(deps: ServerDeps): ToolHandlers {
     },
 
     flushWebSearches: async () => {
-      if (deps.webSearcher && state.pendingWebSearches.length > 0) {
-        await deps.webSearcher(state.pendingWebSearches);
-        state.pendingWebSearches.length = 0;
+      if (deps.webSearcher && state.pendingWebSearches.size > 0) {
+        await deps.webSearcher([...state.pendingWebSearches.values()]);
+        state.pendingWebSearches.clear();
       }
     },
 
@@ -624,15 +630,22 @@ export function makeHandlers(deps: ServerDeps): ToolHandlers {
           return a.keyPath.localeCompare(b.keyPath);
         });
 
+      const reviewKeys: ReportStats["reviewKeys"] = [];
+      let translatedAuto = 0;
+      for (const outcome of state.outcomes.values()) {
+        if (outcome) reviewKeys.push(outcome);
+        else translatedAuto += 1;
+      }
+
       const finalStats: ReportStats = {
         detectedBundles: deps.bundles.length,
         sourceLocale: deps.bundles[0]?.sourceLocale ?? "en",
         targetLocales: [...targetLocales].sort(),
         changedKeys: deps.tasks.length / Math.max(targetLocales.size, 1),
-        translatedAuto: state.translatedAuto,
-        flaggedForReview: state.flaggedForReview,
+        translatedAuto,
+        flaggedForReview: reviewKeys.length,
         updatedFiles: [...state.updatedFiles].sort(),
-        reviewKeys: state.reviewKeys,
+        reviewKeys,
         htmlReport: {
           generatedAt: new Date().toISOString(),
           groups: groups.map((group) => ({
