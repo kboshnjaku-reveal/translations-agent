@@ -25,10 +25,14 @@ export function scoreConfidence(opts: {
     total = (locale * 0.4 + structure * 0.15) / 0.55;
   }
 
+  // Guard the tier boundaries against floating-point noise: weighted sums that
+  // are mathematically exactly on a boundary (e.g. 0.95 or 0.70) can land a
+  // few ulps to either side and would otherwise be misclassified.
+  const EPSILON = 1e-9;
   let tier: ConfidenceTier;
-  if (total > 0.95) tier = "auto";
-  else if (total >= 0.85) tier = "optional";
-  else if (total >= 0.7) tier = "escalate";
+  if (total > 0.95 + EPSILON) tier = "auto";
+  else if (total >= 0.85 - EPSILON) tier = "optional";
+  else if (total >= 0.7 - EPSILON) tier = "escalate";
   else tier = "mandatory";
 
   return { total, tier, components: { web, locale, structure } };

@@ -1,8 +1,29 @@
 import { z } from "zod";
-import { tool } from "@openai/agents";
+import { Agent, tool, type Model, type Tool } from "@openai/agents";
 import { makeHandlers, type ServerDeps, type ReportStats, type ToolHandlers } from "./tools-core.js";
 
 export type { ServerDeps, ReportStats };
+
+// ── Per-group agent ────────────────────────────────────────────────────────────
+
+// `model` also accepts a Model instance so tests can script the run loop.
+export function makeGroupAgent(opts: {
+  model: string | Model;
+  systemPrompt: string;
+  commitTool: Tool;
+}): Agent {
+  return new Agent({
+    name: "Translations Agent",
+    instructions: opts.systemPrompt,
+    model: opts.model,
+    tools: [opts.commitTool],
+    // The system prompt forbids any text after the commit, but the run loop
+    // only terminates on a non-empty final text message — an obedient model
+    // would spin silent turns into Max turns exceeded. End the run at the
+    // commit itself instead.
+    toolUseBehavior: { stopAtToolNames: ["commit_bundle"] },
+  });
+}
 
 // ── Parameter schemas ──────────────────────────────────────────────────────────
 
@@ -27,7 +48,7 @@ export function buildOpenAITools(deps: ServerDeps) {
   const commitTool = tool({
     name: "commit_bundle",
     description:
-      "Persist translation updates for a single bundle. Call ONCE per key group with one entry in `updates` for every locale you translated. The server validates placeholder structure and locale rules, scores confidence, and overrides needsReview to true when confidence is low (escalate or mandatory tier). Set needsReview=true if you have specific quality concerns; the server may also set it independently. Use this — never use raw Write on locale JSON.",
+      "Persist translation updates for a single bundle. Call ONCE per key group with one entry in `updates` for every locale you translated. Every update keyPath must be `group.keyPath` verbatim (never rewrite its locale prefix); mismatched keyPaths are rejected. The server validates placeholder structure and locale rules, scores confidence, and overrides needsReview to true when confidence is low (escalate or mandatory tier). Set needsReview=true if you have specific quality concerns; the server may also set it independently. Use this — never use raw Write on locale JSON.",
     parameters: commitBundleParams,
     execute: async (input: z.infer<typeof commitBundleParams>) => h.commitBundle(input),
   });

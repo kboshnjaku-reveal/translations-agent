@@ -1,5 +1,6 @@
 import path from "node:path";
 import fs from "node:fs/promises";
+import { fileURLToPath } from "node:url";
 import { scanRepository } from "../agent/repository.js";
 import { detectChangedKeys } from "../agent/git.js";
 import { buildWorkQueue } from "../agent/work-queue.js";
@@ -18,8 +19,9 @@ async function main() {
   }
   const tasks = buildWorkQueue({ bundles, changedByBundle });
 
+  // fileURLToPath (not URL.pathname) so paths with spaces don't stay %20-encoded.
   const rulesPath = path.resolve(
-    path.dirname(new URL(import.meta.url).pathname),
+    path.dirname(fileURLToPath(import.meta.url)),
     "..",
     "data",
     "locale-rules.json",

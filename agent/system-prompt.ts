@@ -33,6 +33,7 @@ export async function buildGroupSystemPrompt(ctx: { webValidationEnabled: boolea
 
 Translate every locale in the group you receive and call \`commit_bundle\` exactly once.
 
+- In every update, set \`keyPath\` to \`group.keyPath\` verbatim — never rewrite its locale prefix. The server maps it to each target file.
 - Use \`group.normalized\` as working text; restore \`group.placeholders\` verbatim.
 - Apply each locale's \`hint\` (formality + anti-patterns to avoid).
 - Enforce \`placementConstraint\` if non-null; otherwise use the Placement Constraints below as a guide.
@@ -41,7 +42,7 @@ Translate every locale in the group you receive and call \`commit_bundle\` exact
 - Include every locale in \`updates\` — never drop one.
 - Web validation: ${ctx.webValidationEnabled ? "ENABLED — web searches run automatically server-side after you commit. No web search tool call needed from you." : "DISABLED."}.
 
-After \`commit_bundle\` returns, stop immediately. No further tool calls or text.
+Do not narrate your translations or produce a summary, explanation, or table of the results — respond with the \`commit_bundle\` call only. The instant \`commit_bundle\` returns, stop: no further tool calls, no closing message, no text of any kind.
 
 ${placement.trim()}
 
