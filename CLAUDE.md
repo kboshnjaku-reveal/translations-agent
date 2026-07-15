@@ -18,7 +18,7 @@ A Node CLI does deterministic pre-flight (scan → git-diff → flatten work que
 | [agent/index.ts](agent/index.ts) | CLI entry: flag parsing, permission prompt, pre-flight, glossary build (`--glossary`), checkpoint load/save, per-group agent loop (with glossary bypass; on the Anthropic path also per-group retry and failed-group tracking), token ledger update, HTML report write, exit (code 3 on failed groups) |
 | [agent/tools.ts](agent/tools.ts) | Re-export shim — delegates to `tools-openai.ts` or `tools-anthropic.ts` |
 | [agent/tools-core.ts](agent/tools-core.ts) | Shared MCP handler logic (`makeHandlers(deps)`), all type definitions (`Task`, `Update`, `ReportStats`, HTML report types); `ServerDeps` includes `glossary?: GlossaryEntry[]` and `resolvedFromGlossary?: Set<string>` for the glossary bypass fast path |
-| [agent/tools-openai.ts](agent/tools-openai.ts) | `buildOpenAITools(deps)` → `{tools, toolNames, handlers, commitTool}` — wraps handlers as `@openai/agents` `tool()` objects; `index.ts` passes only `commitTool` to the agent |
+| [agent/tools-openai.ts](agent/tools-openai.ts) | `buildOpenAITools(deps)` → `{tools, toolNames, handlers, commitTool}` — wraps handlers as `@openai/agents` `tool()` objects; `index.ts` passes only `commitTool` to the agent. Also `makeGroupAgent()` — builds the per-group `Agent` with `toolUseBehavior: {stopAtToolNames: ["commit_bundle"]}` so the run terminates at the commit instead of exhausting `maxTurns` |
 | [agent/tools-anthropic.ts](agent/tools-anthropic.ts) | `buildAnthropicServer(deps)` → `{server, makeServer, toolNames, handlers}` — `makeServer()` creates a fresh `createSdkMcpServer()` instance per `query()` session (an instance can only be attached to one transport at a time); `index.ts` restricts `allowedTools` to `commit_bundle` only |
 | [agent/system-prompt.ts](agent/system-prompt.ts) | `buildGroupSystemPrompt(ctx)` — per-group prompt (role + task instruction + placement + safety); `buildSystemPrompt(ctx)` — legacy full-loop prompt (not currently used) |
 | [agent/repository.ts](agent/repository.ts) | Scans repo for locale bundles (directories containing source-locale JSON) |
@@ -95,7 +95,8 @@ The MCP server (`createSdkMcpServer`) and `allTools` array in the provider build
 - Builder: `buildOpenAITools(deps)` → `{tools, toolNames, handlers, commitTool}`
 - Each tool: `tool({name, description, parameters: ZodSchema, execute})`
 - Nullable optional fields in Zod schemas — GPT may send `null` for optional args
-- Per-group execution: `new Agent({instructions, model, tools: [commitTool]})` then `run(agent, prompt, {stream: true, maxTurns: 5})`
+- Per-group execution: `makeGroupAgent({model, systemPrompt, commitTool})` (in `tools-openai.ts`) then `run(agent, prompt, {stream: true, maxTurns: 5})`
+- The agent sets `toolUseBehavior: {stopAtToolNames: ["commit_bundle"]}` — the run ends at the commit itself. Without it, the system prompt's "no text after commit" instruction makes the model emit empty turns, and the SDK (which only terminates on a non-empty final text message) loops to `Max turns (5) exceeded` (see `test/integration/openai-run-termination.test.ts`)
 - Default model: `gpt-4o-mini`
 
 ### Anthropic (`@anthropic-ai/claude-agent-sdk`)

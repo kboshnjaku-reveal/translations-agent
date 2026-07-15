@@ -1,8 +1,29 @@
 import { z } from "zod";
-import { tool } from "@openai/agents";
+import { Agent, tool, type Model, type Tool } from "@openai/agents";
 import { makeHandlers, type ServerDeps, type ReportStats, type ToolHandlers } from "./tools-core.js";
 
 export type { ServerDeps, ReportStats };
+
+// ── Per-group agent ────────────────────────────────────────────────────────────
+
+// `model` also accepts a Model instance so tests can script the run loop.
+export function makeGroupAgent(opts: {
+  model: string | Model;
+  systemPrompt: string;
+  commitTool: Tool;
+}): Agent {
+  return new Agent({
+    name: "Translations Agent",
+    instructions: opts.systemPrompt,
+    model: opts.model,
+    tools: [opts.commitTool],
+    // The system prompt forbids any text after the commit, but the run loop
+    // only terminates on a non-empty final text message — an obedient model
+    // would spin silent turns into Max turns exceeded. End the run at the
+    // commit itself instead.
+    toolUseBehavior: { stopAtToolNames: ["commit_bundle"] },
+  });
+}
 
 // ── Parameter schemas ──────────────────────────────────────────────────────────
 

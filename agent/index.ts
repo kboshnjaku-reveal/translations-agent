@@ -9,7 +9,7 @@ import { ensureCleanGitState, detectChangedKeys, isGitRepo, getHeadSha } from ".
 import { loadCheckpoint, saveCheckpoint, deleteCheckpoint, isCheckpointValid, digestContents, type Checkpoint } from "../lib/checkpoint.js";
 import { buildWorkQueue } from "./work-queue.js";
 import { buildGroupSystemPrompt } from "./system-prompt.js";
-import { buildOpenAITools } from "./tools-openai.js";
+import { buildOpenAITools, makeGroupAgent } from "./tools-openai.js";
 import { buildAnthropicServer } from "./tools-anthropic.js";
 import { writeHtmlReport } from "./html-report.js";
 import type { HtmlWebSearchEvent, ReportStats, KeyGroupResponse } from "./tools-core.js";
@@ -181,13 +181,12 @@ async function runOpenAIGroup(opts: {
   commitTool: import("@openai/agents").Tool;
   quiet: boolean;
 }): Promise<TokenUsage> {
-  const { Agent, run } = await import("@openai/agents");
+  const { run } = await import("@openai/agents");
 
-  const agent = new Agent({
-    name: "Translations Agent",
-    instructions: opts.systemPrompt,
+  const agent = makeGroupAgent({
     model: opts.model,
-    tools: [opts.commitTool],
+    systemPrompt: opts.systemPrompt,
+    commitTool: opts.commitTool,
   });
 
   const prompt = `Translate this group:\n\n${JSON.stringify(opts.group, null, 2)}`;
