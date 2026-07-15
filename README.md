@@ -95,9 +95,10 @@ If more than one provider is configured (e.g. both API keys, or an OpenAI key pl
 
 **Amazon Bedrock notes:**
 
-- No `ANTHROPIC_API_KEY` is needed. The Claude Agent SDK authenticates through the standard AWS credential chain (environment variables, shared profile, or SSO), so set your AWS credentials and `AWS_REGION` alongside `CLAUDE_CODE_USE_BEDROCK=1`.
+- No `ANTHROPIC_API_KEY` is needed for translation. The Claude Agent SDK authenticates through the standard AWS credential chain (environment variables, shared profile, or SSO), so set your AWS credentials and `AWS_REGION` alongside `CLAUDE_CODE_USE_BEDROCK=1`.
 - The model must be a Bedrock model or inference-profile id (e.g. `us.anthropic.claude-sonnet-4-5-20250929-v1:0`), not a bare Anthropic alias.
 - Model resolution precedence for the Anthropic provider: `--model` flag > `ANTHROPIC_MODEL` environment variable > provider default.
+- **Web validation is the one exception to "no API key needed".** The web search step calls the Anthropic Messages API directly, not Bedrock, so it requires `ANTHROPIC_API_KEY`. With Bedrock-only credentials, translations still complete normally but the report shows `(web search failed)` for each locale. Either set `ANTHROPIC_API_KEY` alongside your Bedrock configuration (this does not trigger the provider-choice prompt) or pass `--no-web-validate`.
 
 ---
 
@@ -108,7 +109,7 @@ If more than one provider is configured (e.g. both API keys, or an OpenAI key pl
 | `--dry-run` | Run the full pipeline (model calls, validation, scoring) but skip the final disk writes. Report stats are still produced. Progress is not checkpointed in dry-run mode. |
 | `--yes`, `-y` | Skip the interactive permission prompt. Use for unattended runs (CI, scripts). |
 | `--json` | Emit the final report as JSON on stdout. Progress and tool-call narration are routed to stderr. |
-| `--no-web-validate` | Disable web search validation for ambiguous or legal phrases (enabled by default). |
+| `--no-web-validate` | Disable web search validation (enabled by default). Web searches run as one deferred batch after all translations commit; the evidence (queries, sources, summaries) appears in the report but does not affect confidence scores. |
 | `--glossary` | Build a translation glossary from existing locale files during pre-flight. Keys with a single exact match across all target locales skip the AI call entirely (score 100%, no web search). |
 | `--source-locale <code>` | Override auto-detection of the source language (e.g. `--source-locale en-US`). |
 | `--root <path>` | Operate on a directory other than the current working directory. |
@@ -205,6 +206,7 @@ translations-agent --no-resume
 - Preserves placeholders (`{{var}}`, `{var}`, `${var}`, `%s`, `%d`), ICU plural/select syntax, HTML tags, and escape sequences.
 - Applies per-locale grammar rules (formality, spelling, anti-patterns) defined in `data/locale-rules.json`.
 - Scores each translation; low-confidence translations get a sibling `<key>__needsReview: true` flag rather than being dropped.
+- Validates terminology against live web sources (unless `--no-web-validate`), run as one deferred batch after translation; the evidence is attached to the report for human reviewers.
 - Builds a translation glossary from existing locale files when `--glossary` is set.
   Keys whose source value exactly matches a glossary entry across every target locale
   are committed directly without an AI call, scored at 100% confidence.
@@ -254,8 +256,8 @@ The HTML report includes per-locale web validation context when captured during 
 - Web search queries
 - Source/reference links found during web search
 - Evidence summaries returned by the search step
-- Evidence transparency metadata (`evidenceStatus`, `evidenceOrigin`, score source)
-- Raw WebSearch transcript entries (query + response summary + source count)
+
+Web validation is evidence-only: it gives reviewers real-world references to judge a translation against, but it does not change the confidence score or the `__needsReview` decision. The searches run as a single batched step after all translations have committed (you'll see `→ Running deferred web searches…` in the output), so they never slow down or interfere with the agent loop.
 
 In `--json` mode, the same data lands on stdout as a single JSON object — useful for PR bots and CI gates:
 
@@ -308,9 +310,10 @@ The agent runs against your real filesystem and your git config, so the tool was
 | Unexpected work queue | The queue size is printed to stderr at the end of pre-flight, before the agent loop starts. |
 | Provider not selected | Confirm the correct key is exported. More than one configured provider (both API keys, or a key plus `CLAUDE_CODE_USE_BEDROCK=1`) triggers the interactive choice prompt. |
 | Exit code 3 / `FAILED (not translated)` section | One or more key groups never committed after two attempts (agent stall, SDK error, timeout). The checkpoint is kept — re-run the agent to retry only the failed groups. |
-| `Agent finished without emitting a report` | The agent exited before calling `commit_bundle` (or called it without a result). Usually means `maxTurns` (5) was exhausted for a group. Re-run; if it persists, check `--dry-run` output for that group. |
+| `Agent finished without emitting a report` (exit code 2) | The report is built by the CLI after the agent loop, so this indicates an internal error in the run itself, not a stalled group (per-group failures exit with code 3 instead). Check stderr for errors from `commit_bundle` or the report step, and re-run — progress is checkpointed. |
 | Agent stalls or emits nothing (Anthropic) | Set `DEBUG_TRACE=1` to stream the Claude Agent SDK's debug output to stderr (prefixed `[sdk]`) and see what the CLI subprocess is doing. |
 | Bedrock model errors | On Bedrock, `--model` / `ANTHROPIC_MODEL` must be a Bedrock model or inference-profile id (e.g. `us.anthropic.claude-sonnet-4-5-20250929-v1:0`), and AWS credentials plus `AWS_REGION` must be set. |
+| Report shows `(web search failed)` on every locale | Web validation calls the Anthropic Messages API directly and needs `ANTHROPIC_API_KEY` — Bedrock-only credentials cannot authenticate it. Set the key alongside your Bedrock config, or pass `--no-web-validate`. Translations themselves are unaffected. |
 | Checkpoint not resuming | HEAD SHA or a source file changed since the last run — the stale checkpoint is deleted automatically and a fresh run begins. |
 | Run starts over unexpectedly | Check if `--no-resume` or `--dry-run` is set; both skip checkpoint loading. |
 
