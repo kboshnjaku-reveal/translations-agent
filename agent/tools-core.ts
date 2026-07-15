@@ -304,6 +304,30 @@ export function makeHandlers(deps: ServerDeps): ToolHandlers {
     htmlGroups: new Map<string, GroupAccumulator>(),
     reportEmitted: false,
     pendingWebSearches: [] as Array<{ taskId: string; targetLocale: string; query: string }>,
+    currentGroup: null as { bundleId: string; keyPath: string; sourceLocale: string } | null,
+  };
+
+  // The agent handles exactly one group per session, but models sometimes
+  // rewrite the group keyPath per target locale (e.g. locale-wrapper bundles:
+  // "en.billing.x" → "da.billing.x"). Everything keyed on the exact keyPath —
+  // report cards, committedGroups, the checkpoint — silently misses on such a
+  // rewrite, so map provably-equivalent forms back to the group keyPath and
+  // refuse the rest.
+  const canonicalizeKeyPath = (
+    keyPath: string,
+    targetLocale: string,
+    group: { keyPath: string; sourceLocale: string },
+  ): string | null => {
+    if (keyPath === group.keyPath) return group.keyPath;
+    if (keyPath === `${targetLocale}.${group.keyPath}`) return group.keyPath;
+    const srcPrefix = `${group.sourceLocale}.`;
+    if (
+      group.keyPath.startsWith(srcPrefix) &&
+      keyPath === `${targetLocale}.${group.keyPath.slice(srcPrefix.length)}`
+    ) {
+      return group.keyPath;
+    }
+    return null;
   };
   const remaining = [...deps.tasks];
 
@@ -327,6 +351,11 @@ export function makeHandlers(deps: ServerDeps): ToolHandlers {
       remaining.push(...others);
 
       const groupId = randomBytes(8).toString("hex");
+      state.currentGroup = {
+        bundleId: first.bundleId,
+        keyPath: first.keyPath,
+        sourceLocale: first.sourceLocale,
+      };
       const bundle = deps.bundles.find((b) => b.id === first.bundleId);
       const placementSection = (deps.localeRules.placement ?? {}) as Record<string, unknown>;
       const placementRule =
@@ -384,11 +413,34 @@ export function makeHandlers(deps: ServerDeps): ToolHandlers {
       const bundle = deps.bundles.find((b) => b.id === bundleId);
       if (!bundle) return err(`Unknown bundleId: ${bundleId}`);
 
+      const group = state.currentGroup;
+      const preRejected: Array<{ keyPath: string; targetLocale: string; reason: string }> = [];
+      const canonicalUpdates: typeof updates = [];
+      for (const u of updates) {
+        if (!group || group.bundleId !== bundleId) {
+          canonicalUpdates.push(u);
+          continue;
+        }
+        const canonical = canonicalizeKeyPath(u.keyPath, u.targetLocale, group);
+        if (canonical === null) {
+          preRejected.push({
+            keyPath: u.keyPath,
+            targetLocale: u.targetLocale,
+            reason: `keyPath does not match the current group ("${group.keyPath}") — use the group keyPath verbatim for every locale`,
+          });
+          continue;
+        }
+        if (canonical !== u.keyPath) {
+          deps.log(`[commit_bundle] canonicalized keyPath ${u.keyPath} → ${canonical} (${u.targetLocale})`);
+        }
+        canonicalUpdates.push({ ...u, keyPath: canonical });
+      }
+
       const sourceByKey = new Map<string, string>();
       for (const entry of bundle.sourceFile.entries) sourceByKey.set(entry.keyPath, entry.value);
 
       // Server-side validation + scoring; override needsReview when confidence is low
-      const scoredUpdates = updates.map((u) => {
+      const scoredUpdates = canonicalUpdates.map((u) => {
         const task = taskIndex.get(`${bundleId}::${u.keyPath}::${u.targetLocale}`);
         const isGlossaryResolved = task
           ? (deps.resolvedFromGlossary?.has(task.taskId) ?? false)
@@ -450,6 +502,7 @@ export function makeHandlers(deps: ServerDeps): ToolHandlers {
           dryRun: deps.dryRun,
         },
       );
+      result.rejected.push(...preRejected);
 
       // Collect web search queries to run after the agent loop, outside the
       // agent SDK's execution context. Running API calls here can interfere
@@ -515,7 +568,7 @@ export function makeHandlers(deps: ServerDeps): ToolHandlers {
       );
 
       if (deps.onGroupCommitted) {
-        const uniqueKeyPaths = new Set(updates.map((u) => u.keyPath));
+        const uniqueKeyPaths = new Set(canonicalUpdates.map((u) => u.keyPath));
         for (const keyPath of uniqueKeyPaths) {
           await deps.onGroupCommitted(bundleId, keyPath);
         }

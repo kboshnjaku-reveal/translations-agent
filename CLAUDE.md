@@ -84,7 +84,8 @@ The MCP server (`createSdkMcpServer`) and `allTools` array in the provider build
 6. **Fresh agent per key group.** One `run()` (OpenAI) or `query()` (Anthropic) per key group; `maxTurns: 5`. No context leaks between groups.
 7. **Checkpoint invalidation.** If the HEAD SHA or any source file digest changes between runs, the saved checkpoint is discarded and the run starts fresh.
 8. **Fresh MCP server per Anthropic session.** Never share one in-process MCP server instance across `query()` calls — each session gets its own via `makeServer()`. A shared instance lets a previous session's deferred teardown detach the server from the current session's transport and silently drop MCP responses. See [docs/postmortem-alternating-group-stall.md](docs/postmortem-alternating-group-stall.md).
-9. **No silent group skips (Anthropic path).** `committedGroups` (fed by the server-side `onGroupCommitted` callback) is the source of truth for group success — never the agent's output. A group that fails to commit is retried once (`GROUP_MAX_ATTEMPTS = 2`); if it still fails it lands in the `FAILED (not translated)` report section, the checkpoint is kept, and the process exits with code 3.
+9. **Update keyPaths are canonicalized against the current group.** `commit_bundle` maps agent-sent keyPaths that provably refer to the current group (locale-wrapper swap `en.x` → `da.x`, or a prepended target locale) back to `group.keyPath`, and rejects the rest. Everything keyed on the exact keyPath — HTML report cards, `committedGroups`, the checkpoint — depends on this; before it existed, a model that rewrote the wrapper prefix per locale produced reports missing keys, double-committed groups, and poisoned checkpoints (see `test/integration/commit-keypath-canonicalization.test.ts`).
+10. **No silent group skips (Anthropic path).** `committedGroups` (fed by the server-side `onGroupCommitted` callback) is the source of truth for group success — never the agent's output. A group that fails to commit is retried once (`GROUP_MAX_ATTEMPTS = 2`); if it still fails it lands in the `FAILED (not translated)` report section, the checkpoint is kept, and the process exits with code 3.
 
 ---
 
@@ -101,7 +102,7 @@ The MCP server (`createSdkMcpServer`) and `allTools` array in the provider build
 - Builder: `buildAnthropicServer(deps)` → `{server, makeServer, toolNames, handlers}`
 - Tool names are prefixed `mcp__localizer__*` in the `toolNames` array
 - Per-group execution: `query({prompt, options: {model, systemPrompt, mcpServers: {localizer: makeServer()}, allowedTools: ["mcp__localizer__commit_bundle"], maxTurns: 5, abortController}})` — fresh MCP server instance per session (invariant 8); a per-session `AbortController` is aborted on every exit path to kill the CLI subprocess deterministically
-- Per-turn timeout: 30s before `commit_bundle`, 8s after (the SDK often stalls waiting for a closing assistant message once the commit has landed). A pre-commit timeout is a failure, not a skip — the outer loop retries the group once, then records it as failed (invariant 9)
+- Per-turn timeout: 30s before `commit_bundle`, 8s after (the SDK often stalls waiting for a closing assistant message once the commit has landed). A pre-commit timeout is a failure, not a skip — the outer loop retries the group once, then records it as failed (invariant 10)
 - Default model: `claude-opus-4-7`
 - Model resolution precedence: `--model` > `ANTHROPIC_MODEL` env var > default
 
