@@ -3,116 +3,27 @@ import assert from "node:assert/strict";
 import fs from "node:fs/promises";
 import path from "node:path";
 import os from "node:os";
-import http from "node:http";
-import { spawn, execFileSync } from "node:child_process";
-import { fileURLToPath } from "node:url";
-import type { AddressInfo } from "node:net";
+import { baseEnv, git, jsonError, runCli, startFakeApi, type FakeApi } from "../helpers/cli-harness.js";
 
 // End-to-end: runs the real CLI against a throwaway git repo, with every
 // provider pointed at a local fake API that returns the provider's real error
 // responses. No external network traffic.
 
-const AGENT_ENTRY = fileURLToPath(new URL("../../agent/index.ts", import.meta.url));
-// Full tsx loader (ESM + CJS), as `npm run dev` uses: the ESM-only "tsx/esm"
-// breaks dotenv's CommonJS require of its package.json.
-const TSX_LOADER = import.meta.resolve("tsx");
-
 const EXIT_STOPPED_EXTERNAL = 4;
 const EXIT_SIGTERM = 143;
 
 async function makeRepo(dir: string): Promise<void> {
-  const git = (...args: string[]) => execFileSync("git", args, { cwd: dir, stdio: "ignore" });
   await fs.mkdir(path.join(dir, "locales"), { recursive: true });
   await fs.writeFile(path.join(dir, "locales/en.json"), JSON.stringify({ common: { save: "Save" } }, null, 2));
   await fs.writeFile(path.join(dir, "locales/de.json"), JSON.stringify({ common: { save: "Speichern" } }, null, 2));
-  git("init", "-q");
-  git("-c", "user.email=t@t", "-c", "user.name=t", "add", ".");
-  git("-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "init");
+  git(dir, "init", "-q");
+  git(dir, "add", ".");
+  git(dir, "commit", "-qm", "init");
   // Three new source keys → three key groups to translate.
   await fs.writeFile(
     path.join(dir, "locales/en.json"),
     JSON.stringify({ common: { save: "Save", cancel: "Cancel", delete: "Delete", archive: "Archive" } }, null, 2),
   );
-}
-
-type FakeApi = { url: string; hits: () => number; close: () => Promise<void> };
-
-async function startFakeApi(
-  respond: (res: http.ServerResponse) => void,
-): Promise<FakeApi> {
-  let hits = 0;
-  const sockets = new Set<import("node:net").Socket>();
-  const server = http.createServer((req, res) => {
-    if (req.method === "POST") hits += 1;
-    req.resume();
-    req.on("end", () => respond(res));
-  });
-  server.on("connection", (s) => {
-    sockets.add(s);
-    s.on("close", () => sockets.delete(s));
-  });
-  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
-  const { port } = server.address() as AddressInfo;
-  return {
-    url: `http://127.0.0.1:${port}`,
-    hits: () => hits,
-    close: async () => {
-      for (const s of sockets) s.destroy();
-      await new Promise<void>((resolve) => server.close(() => resolve()));
-    },
-  };
-}
-
-function jsonError(status: number, body: unknown, headers: Record<string, string> = {}) {
-  return (res: http.ServerResponse) => {
-    res.writeHead(status, { "content-type": "application/json", ...headers });
-    res.end(JSON.stringify(body));
-  };
-}
-
-/** Minimal env so the developer's real keys and settings never leak in. */
-function baseEnv(): NodeJS.ProcessEnv {
-  return {
-    PATH: process.env.PATH,
-    HOME: process.env.HOME,
-    TMPDIR: process.env.TMPDIR,
-    OPENAI_AGENTS_DISABLE_TRACING: "1",
-    DISABLE_TELEMETRY: "1",
-    DISABLE_ERROR_REPORTING: "1",
-    CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
-  };
-}
-
-type CliRun = { code: number | null; output: string };
-
-function runCli(
-  repo: string,
-  env: NodeJS.ProcessEnv,
-  opts: { onOutput?: (soFar: string, kill: (signal: NodeJS.Signals) => void) => void; timeoutMs?: number } = {},
-): Promise<CliRun> {
-  return new Promise((resolve, reject) => {
-    // cwd = the target repo, so dotenv never picks up this project's .env.
-    const child = spawn(
-      process.execPath,
-      ["--import", TSX_LOADER, AGENT_ENTRY, "--yes", "--no-web-validate", "--no-html-report"],
-      { cwd: repo, env },
-    );
-    let output = "";
-    const onData = (chunk: Buffer) => {
-      output += chunk.toString();
-      opts.onOutput?.(output, (signal) => child.kill(signal));
-    };
-    child.stdout.on("data", onData);
-    child.stderr.on("data", onData);
-    const timer = setTimeout(() => {
-      child.kill("SIGKILL");
-      reject(new Error(`CLI did not exit within ${opts.timeoutMs ?? 60_000}ms. Output:\n${output}`));
-    }, opts.timeoutMs ?? 60_000);
-    child.on("exit", (code, signal) => {
-      clearTimeout(timer);
-      resolve({ code: code ?? (signal ? -1 : null), output });
-    });
-  });
 }
 
 async function checkpointExists(repo: string): Promise<boolean> {

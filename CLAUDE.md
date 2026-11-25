@@ -25,6 +25,7 @@ A Node CLI does deterministic pre-flight (scan → git-diff → flatten work que
 | [agent/repository.ts](agent/repository.ts) | Scans repo for locale bundles (directories containing source-locale JSON) |
 | [agent/git.ts](agent/git.ts) | `detectChangedKeys()` — compares HEAD vs. working tree via `simple-git`; `ensureCleanGitState()`, `getHeadSha()`, `isGitRepo()` |
 | [agent/work-queue.ts](agent/work-queue.ts) | `buildWorkQueue()` — cartesian product of (changed keys × target locales) with placement inference and pre-computed normalization/classification |
+| [agent/target-locale.ts](agent/target-locale.ts) | `--target-locale` support: `selectTargetLocale(bundles, code)` narrows every bundle to that one locale file (others untouched, bundles without it skipped); `findMissingKeys(bundle, target)` lists source keys the target lacks or has empty (locale-wrapper aware); `mergeChangedKeys()` unions them with the git-diff changes |
 | [agent/locale-writer.ts](agent/locale-writer.ts) | Atomic JSON merge + temp-file rename. **The only code that writes locale files.** |
 | [agent/html-report.ts](agent/html-report.ts) | `writeHtmlReport(root, report)` — generates and writes a self-contained HTML report to `reports/translation-report-YYYYMMDD-HHMMSS.html` |
 | [agent/web-search-batch.ts](agent/web-search-batch.ts) | `runBatchWebSearch(queries, webSearchByTaskId)` — fires OpenAI web search for all locales in a group simultaneously; populates the `webSearchByTaskId` map used by the HTML report |
@@ -39,7 +40,7 @@ A Node CLI does deterministic pre-flight (scan → git-diff → flatten work que
 | [lib/confidence-scorer.ts](lib/confidence-scorer.ts) | `scoreConfidence({webScore?, localeScore, structureScore})` → `{total, tier, components}` |
 | [lib/locale-validator.ts](lib/locale-validator.ts) | `validateLocale(translation, locale)` → `{issues[], score}` |
 | [lib/trace.ts](lib/trace.ts) | `TraceRegistry` — issues and verifies pipeline step tokens (reserved for future use) |
-| [lib/checkpoint.ts](lib/checkpoint.ts) | `loadCheckpoint`, `saveCheckpoint`, `deleteCheckpoint`, `isCheckpointValid`, `digestContents` — crash-resume state stored at `.translations-agent/state.json`; optional `lastStop` records why the previous run stopped |
+| [lib/checkpoint.ts](lib/checkpoint.ts) | `loadCheckpoint`, `saveCheckpoint`, `deleteCheckpoint`, `isCheckpointValid`, `filterCompletedTasks`, `digestContents` — crash-resume state stored at `.translations-agent/state.json`; completed groups record their locales; optional `lastStop` records why the previous run stopped |
 | [lib/failure-classifier.ts](lib/failure-classifier.ts) | `classifyFailure(RunFailure)` → `{category, label, source, fatal, hint}`; `formatFailure()` — turns a provider error (HTTP status, provider code, Claude SDK error type, message) into a console reason such as `LOGIN / CREDENTIALS (outside the script): …` |
 
 ### Other directories
@@ -139,9 +140,9 @@ Both providers share `makeHandlers(deps)` from `tools-core.ts`.
 ## Checkpoint / resume
 
 On each non-dry-run, non-`--no-resume` run:
-1. `index.ts` saves a checkpoint to `.translations-agent/state.json` before the agent loop starts. The checkpoint records the current HEAD SHA, a SHA-256 digest of each source file, and a list of completed `{bundleId, keyPath}` groups.
+1. `index.ts` saves a checkpoint to `.translations-agent/state.json` before the agent loop starts. The checkpoint records the current HEAD SHA, a SHA-256 digest of each source file (all scanned bundles, even on a `--target-locale` run, so runs for different locales share one valid checkpoint), and a list of completed `{bundleId, keyPath, locales}` groups. `locales` is what the commit covered; entries from older checkpoints lack it and cover every locale.
 2. After each successful `commit_bundle`, the `onGroupCommitted` callback appends the group to the checkpoint and re-saves it.
-3. On the next run, if the checkpoint HEAD SHA and source digests still match, completed groups are filtered out of the task list and skipped.
+3. On the next run, if the checkpoint HEAD SHA and source digests still match, completed tasks are filtered out per (key, locale) by `filterCompletedTasks()` — a key completed by a `--target-locale fr` run is still translated for `de` (see `test/integration/cli-target-locale.test.ts`).
 4. The checkpoint is deleted only when every group committed successfully. If any groups failed (exit code 3), it is kept so the next run retries just the failed groups. On a stale checkpoint (source changed), it is replaced.
 5. `--no-resume` skips loading the checkpoint. Progress is still saved unless `--dry-run` is also set.
 
@@ -252,5 +253,5 @@ If more than one provider is configured (both API keys, or an OpenAI key plus Be
 - Modify application code, refactor, or rename keys.
 - Translate from a non-source locale.
 - Delete existing keys.
-- Re-translate keys whose values did not change.
+- Re-translate keys whose values did not change. (`--target-locale` also fills keys the target file is *missing* or has empty — it never overwrites an existing translation whose source is unchanged.)
 - Stay interactive — it exits after one run by design.

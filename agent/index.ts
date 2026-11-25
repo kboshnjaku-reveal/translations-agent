@@ -6,7 +6,8 @@ import fs from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import { scanRepository } from "./repository.js";
 import { ensureCleanGitState, detectChangedKeys, isGitRepo, getHeadSha } from "./git.js";
-import { loadCheckpoint, saveCheckpoint, deleteCheckpoint, isCheckpointValid, digestContents, type Checkpoint } from "../lib/checkpoint.js";
+import { loadCheckpoint, saveCheckpoint, deleteCheckpoint, isCheckpointValid, digestContents, filterCompletedTasks, type Checkpoint } from "../lib/checkpoint.js";
+import { selectTargetLocale, findMissingKeys, mergeChangedKeys } from "./target-locale.js";
 import { buildWorkQueue } from "./work-queue.js";
 import { buildGroupSystemPrompt } from "./system-prompt.js";
 import { buildOpenAITools, runOpenAIGroup } from "./tools-openai.js";
@@ -40,6 +41,7 @@ type Cli = {
   noResume: boolean;
   htmlReport: boolean;
   glossary: boolean;
+  targetLocale?: string;
 };
 
 function parseArgs(argv: string[]): Cli {
@@ -67,6 +69,14 @@ function parseArgs(argv: string[]): Cli {
     else if (a === "--no-resume") cli.noResume = true;
     else if (a === "--no-html-report") cli.htmlReport = false;
     else if (a === "--glossary") cli.glossary = true;
+    else if (a === "--target-locale") {
+      const value = argv[++i];
+      if (!value || value.startsWith("-")) {
+        console.error("ERROR: --target-locale needs a locale code, e.g. --target-locale fr");
+        process.exit(1);
+      }
+      cli.targetLocale = value;
+    }
   }
   return cli;
 }
@@ -78,8 +88,13 @@ Usage:
   translations-agent [options]
 
 Options:
+  --target-locale <code>      Translate into this one locale only (e.g. fr); every other locale
+                              file is left untouched. Fills in every key the locale file is
+                              missing (or has empty), plus keys changed in the source locale —
+                              use it to add a new language. Progress is saved as it goes.
   --dry-run                   Run the full pipeline (model calls, validation, scoring) but
                               skip the final disk writes. Report stats remain accurate.
+                              Saves no progress: an interrupted dry run starts over.
   --yes, -y                   Skip the interactive permission prompt (for CI / scripting).
   --json                      Emit the final report as JSON on stdout. Progress and tool
                               call narration are routed to stderr.
@@ -426,6 +441,12 @@ async function main() {
 
   info(`translations-agent  [provider: ${provider}, model: ${model}${cli.dryRun ? ", DRY-RUN" : ""}]`);
   info(`Root: ${cli.root}`);
+  if (cli.dryRun) {
+    info(
+      "DRY RUN: nothing is written and no progress is saved — an interrupted dry run starts over from the beginning.\n" +
+        "Run without --dry-run to translate and keep progress.",
+    );
+  }
 
   if (!(await isGitRepo(cli.root))) {
     console.error(`ERROR: ${cli.root} is not a git repository.`);
@@ -449,17 +470,29 @@ async function main() {
     process.exit(1);
   }
 
-  let bundles;
+  let scannedBundles;
   try {
-    bundles = await scanRepository(cli.root, cli.sourceLocale);
+    scannedBundles = await scanRepository(cli.root, cli.sourceLocale);
   } catch (e) {
     console.error(`ERROR: ${(e as Error).message}`);
     process.exit(1);
   }
 
-  if (bundles.length === 0) {
+  if (scannedBundles.length === 0) {
     info("No locale bundles detected. Exiting.");
     process.exit(0);
+  }
+
+  let bundles = scannedBundles;
+  if (cli.targetLocale) {
+    const selection = selectTargetLocale(scannedBundles, cli.targetLocale);
+    if (!selection.ok) {
+      console.error(`ERROR: ${selection.error}`);
+      process.exit(1);
+    }
+    bundles = selection.bundles;
+    info(`  Target locale: ${selection.locale} — only ${selection.locale}.json files are translated; other locale files are left untouched.`);
+    for (const id of selection.skippedBundles) info(`  Skipping bundle ${id}: it has no ${selection.locale}.json.`);
   }
 
   info(`  Detected ${bundles.length} bundle(s):`);
@@ -472,13 +505,29 @@ async function main() {
   const changedByBundle = new Map<string, Awaited<ReturnType<typeof detectChangedKeys>>>();
   for (const bundle of bundles) {
     const changes = await detectChangedKeys(cli.root, bundle.sourceFile.absPath);
-    changedByBundle.set(bundle.id, changes);
+    if (cli.targetLocale) {
+      // A new language has no source diff; fill every key its file lacks.
+      const target = bundle.targets[0]!;
+      const missing = findMissingKeys(bundle, target);
+      const merged = mergeChangedKeys(changes, missing);
+      info(
+        `  ${bundle.id}: ${missing.length} key(s) missing in ${target.locale}.json, ` +
+          `${changes.length} changed in ${bundle.sourceLocale}.json → ${merged.length} to translate`,
+      );
+      changedByBundle.set(bundle.id, merged);
+    } else {
+      changedByBundle.set(bundle.id, changes);
+    }
   }
   const totalChanges = [...changedByBundle.values()].reduce((s, list) => s + list.length, 0);
-  info(`  Total changed source-locale keys: ${totalChanges}`);
+  info(`  Total ${cli.targetLocale ? "keys to translate" : "changed source-locale keys"}: ${totalChanges}`);
 
   if (totalChanges === 0) {
-    info("\nNo translation changes detected.\nRun the agent again after future repository changes.");
+    info(
+      cli.targetLocale
+        ? `\n${cli.targetLocale} already has every source key, and nothing changed in the source locale. Nothing to translate.`
+        : "\nNo translation changes detected.\nRun the agent again after future repository changes.",
+    );
     process.exit(0);
   }
 
@@ -486,8 +535,10 @@ async function main() {
 
   // ── Checkpoint / resume ──────────────────────────────────────────────────
   const headSha = await getHeadSha(cli.root);
+  // Digests cover every scanned bundle, not just this run's: a checkpoint is
+  // shared across --target-locale runs and must not look stale to any of them.
   const sourceDigests: Record<string, string> = {};
-  for (const bundle of bundles) {
+  for (const bundle of scannedBundles) {
     const contents = await fs.readFile(bundle.sourceFile.absPath, "utf8");
     sourceDigests[bundle.id] = digestContents(contents);
   }
@@ -509,19 +560,16 @@ async function main() {
       // inherit the previous run's reason.
       delete saved.lastStop;
       await saveCheckpoint(cli.root, saved);
-      const completedSet = new Set(
-        saved.completed.map((c) => `${c.bundleId}::${c.keyPath}`),
-      );
-      const resumedTasks = allTasks.filter(
-        (t) => !completedSet.has(`${t.bundleId}::${t.keyPath}`),
-      );
+      // Per (key, locale): progress saved by a run for another locale does
+      // not skip this run's work.
+      const resumedTasks = filterCompletedTasks(allTasks, saved.completed);
       const skipped = allTasks.length - resumedTasks.length;
       if (skipped > 0) {
         info(`  Resuming from checkpoint — ${skipped} task(s) already completed, ${resumedTasks.length} remaining.`);
         tasks = resumedTasks;
         checkpoint = saved;
       } else {
-        info(`  No key groups were completed before — starting from the first one.`);
+        info(`  None of the saved progress applies to this run — starting from the first key group.`);
         checkpoint = saved;
       }
     } else if (saved) {
@@ -572,6 +620,14 @@ async function main() {
   // Server-side commit signal per key group ("bundleId::keyPath"). This — not
   // anything the agent says — is the source of truth for group success.
   const committedGroups = new Set<string>();
+  // Target locales each key group covers in this run ("bundleId::keyPath").
+  const localesByGroup = new Map<string, string[]>();
+  for (const t of tasks) {
+    const key = `${t.bundleId}::${t.keyPath}`;
+    const list = localesByGroup.get(key) ?? [];
+    if (!list.includes(t.targetLocale)) list.push(t.targetLocale);
+    localesByGroup.set(key, list);
+  }
   // Groups that never committed after all attempts. A non-empty list means the
   // run must exit non-zero: a dropped key group is a failure, never a skip.
   const failedGroups: Array<{ bundleId: string; keyPath: string; locales: string[]; reason: string }> = [];
@@ -602,7 +658,10 @@ async function main() {
     onGroupCommitted: async (bundleId: string, keyPath: string) => {
       committedGroups.add(`${bundleId}::${keyPath}`);
       if (checkpoint) {
-        checkpoint.completed.push({ bundleId, keyPath });
+        // Record which locales this group covered (only the target locale on
+        // a --target-locale run), so other locales still get translated.
+        const locales = localesByGroup.get(`${bundleId}::${keyPath}`);
+        checkpoint.completed.push({ bundleId, keyPath, ...(locales ? { locales } : {}) });
         checkpoint.timestamp = new Date().toISOString();
         await saveCheckpoint(cli.root, checkpoint);
       }
