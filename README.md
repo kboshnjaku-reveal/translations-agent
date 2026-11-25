@@ -1,22 +1,37 @@
 # translations-agent
 
-A CLI that keeps your app's translation files in sync. Run it inside any git repository that contains JSON locale files (`en.json`, `fr.json`, …). It diffs the source locale against the last commit, finds added or changed keys, and uses an AI model to translate them into every target locale — writing results back into the right files. It never modifies application code, never deletes keys, and never re-translates keys that haven't changed.
+A CLI that keeps your app's JSON translation files in sync. Point it at a git repository that contains locale files (`en.json`, `fr.json`, …): it finds the source keys you added or changed, translates them with an AI model, and writes the results into the right files. It can also fill in a whole new language.
+
+It never modifies application code, never deletes keys, and never overwrites a translation whose source text hasn't changed.
+
+**Contents**
+
+1. [Setup](#setup)
+2. [How to use the agent](#how-to-use-the-agent): what gets translated, common tasks, all options, environment variables, exit codes
+3. [When a run stops: failures and resuming](#when-a-run-stops-failures-and-resuming)
+4. [Output and review](#output-and-review)
+5. [Providers](#providers)
+6. [What it does (and what it doesn't)](#what-it-does-and-what-it-doesnt)
+7. [Security model](#security-model)
+8. [Troubleshooting](#troubleshooting)
 
 ---
 
-## Quick Setup Guide
+## Setup
 
-No Node required — just Podman (or Docker).
+Choose one of the two ways to run it.
 
-**Step 1 — clone and build the image:**
+### Option A: container (no Node needed)
+
+Build the image once:
 
 ```bash
 git clone git@github.com:logikcull/translation-agent
 cd translation-agent
-podman build -t translations-agent .
+podman build -t translations-agent .      # or: docker build -t translations-agent .
 ```
 
-**Step 2 — run against any repo** (swap in your path and key):
+Then run it against your app by mounting the app's repository at `/repo`:
 
 ```bash
 podman run --rm \
@@ -25,244 +40,157 @@ podman run --rm \
   translations-agent --yes
 ```
 
-Use `OPENAI_API_KEY` instead if you prefer the OpenAI provider. To authenticate via Amazon Bedrock instead of an API key, pass `-e CLAUDE_CODE_USE_BEDROCK=1 -e AWS_REGION=<region>` plus your AWS credentials (see [Providers](#providers)). The `--yes` flag is required — the container cannot answer interactive prompts.
+- `--yes` is required: a container cannot answer the confirmation prompt. Put any other options after it, e.g. `translations-agent --yes --target-locale fr`.
+- For OpenAI, pass `-e OPENAI_API_KEY=…` instead.
+- For Amazon Bedrock, pass `-e CLAUDE_CODE_USE_BEDROCK=1 -e AWS_REGION=<region>` plus AWS credentials: either `-e AWS_ACCESS_KEY_ID -e AWS_SECRET_ACCESS_KEY -e AWS_SESSION_TOKEN`, or mount your AWS config with `-v ~/.aws:/root/.aws:ro -e AWS_PROFILE=<profile>`.
+- Configure **only one** provider. If OpenAI and Anthropic/Bedrock are both configured, the agent asks which to use, even with `--yes`, and a container cannot answer.
 
----
-
-## Getting started
-
-### 1. Install
+### Option B: Node (version 20 or later)
 
 ```bash
+git clone git@github.com:logikcull/translation-agent
+cd translation-agent
 npm install
+cp .env.example .env              # then set ONE provider in .env
+npm run dev -- --root /path/to/your-app
 ```
 
-Requires Node ≥ 20.
+The `.env` file is read from the folder you run the command in, so run it from the `translation-agent` folder and point `--root` at your app.
 
-### 2. Set your API key
+To get a `translations-agent` command you can run from anywhere, run `npm run build && npm link`. In that case provide the key through your shell (e.g. `export ANTHROPIC_API_KEY=…`) or through a `.env` file in the folder you run it from.
 
-```bash
-cp .env.example .env
-# edit .env and uncomment one of OPENAI_API_KEY / ANTHROPIC_API_KEY
-```
+Without `--yes`, the agent lists the access it needs (read the repository, write locale files) and asks `Continue? (y/N)` before starting.
 
-If more than one provider is configured, the CLI will ask you to choose at startup. See [Providers](#providers) for the full list, including Amazon Bedrock.
-
-### 3. Run inside your target repository
-
-```bash
-# Dev (no build step):
-npx tsx /path/to/translations-agent/agent/index.ts
-
-# Or after `npm run build`:
-translations-agent
-```
-
-The agent prompts for confirmation before writing anything. Pass `--yes` to skip the prompt (for CI), or `--dry-run` to preview without writing.
-
-### 4. Running with Podman / Docker (no Node required)
-
-Clone the repo and build the image once:
-
-```bash
-git clone git@github.com:logikcull/translation-agent
-cd translation-agent
-podman build -t translations-agent .
-```
-
-Then run it from anywhere by mounting your target repo as a volume:
-
-```bash
-podman run --rm \
-  -v /path/to/your-app:/repo \
-  -e ANTHROPIC_API_KEY=sk-ant-your-key-here \
-  translations-agent --yes
-```
-
-Use `OPENAI_API_KEY` instead if you prefer the OpenAI provider. The `--yes` flag is required — the interactive confirmation prompt cannot be answered inside a container.
+> **In the examples below**, `translations-agent …` stands for whichever way you run it: `npm run dev -- --root /path/to/your-app …` (Option B) or `podman run … translations-agent --yes …` (Option A).
 
 ---
 
-## Providers
+## How to use the agent
 
-| Provider | How to select | Default model |
-|---|---|---|
-| OpenAI | Set `OPENAI_API_KEY` | `gpt-4o-mini` |
-| Anthropic (direct API) | Set `ANTHROPIC_API_KEY` | `claude-opus-4-7` |
-| Anthropic via Amazon Bedrock | Set `CLAUDE_CODE_USE_BEDROCK=1` plus AWS credentials and `AWS_REGION` | `us.anthropic.claude-sonnet-4-5-20250929-v1:0` |
+### What gets translated
 
-If more than one provider is configured (e.g. both API keys, or an OpenAI key plus Bedrock), the CLI asks which one to use at startup.
+- **Where it looks.** JSON files inside folders named `locales`, `i18n`, `translations` or `messages`, at any depth. Each folder that holds a source-language file plus at least one other locale file is a *bundle*. The source file is picked as `en.json`, then `en-US.json`, then any English-looking file (override with `--source-locale`). Every other file in the folder is a target locale (`de.json`, `fr.json`, …).
+- **Normal run.** The agent compares the source file in your working copy with the **last commit** (`HEAD`), and translates every key you added or changed into every target locale file of that bundle. A source file that has never been committed counts as entirely new: all of its keys are translated.
+- **`--target-locale fr` run.** The agent works on `fr.json` only, and translates every key that `fr.json` is missing (or has as an empty string), plus any keys you changed in the source file. Every other locale file is left untouched. Use this to add a new language.
+- Keys are never deleted, and an existing translation is never overwritten unless its source text changed.
 
-**Amazon Bedrock notes:**
+### Common tasks
 
-- No `ANTHROPIC_API_KEY` is needed for translation. The Claude Agent SDK authenticates through the standard AWS credential chain (environment variables, shared profile, or SSO), so set your AWS credentials and `AWS_REGION` alongside `CLAUDE_CODE_USE_BEDROCK=1`.
-- The model must be a Bedrock model or inference-profile id (e.g. `us.anthropic.claude-sonnet-4-5-20250929-v1:0`), not a bare Anthropic alias.
-- Model resolution precedence for the Anthropic provider: `--model` flag > `ANTHROPIC_MODEL` environment variable > provider default.
-- **Web validation is the one exception to "no API key needed".** The web search step calls the Anthropic Messages API directly, not Bedrock, so it requires `ANTHROPIC_API_KEY`. With Bedrock-only credentials, translations still complete normally but the report shows `(web search failed)` for each locale. Either set `ANTHROPIC_API_KEY` alongside your Bedrock configuration (this does not trigger the provider-choice prompt) or pass `--no-web-validate`.
+#### Translate keys you added or changed
 
----
+1. Edit the source file, e.g. `locales/en.json`. **Don't commit yet**: the agent finds your changes by comparing your working copy with the last commit, so edits that are already committed are not seen.
+2. Run `translations-agent`.
+3. Review the result (see [Output and review](#output-and-review)), then commit the source and locale files together.
 
-## Flags
+#### Add a new language
 
-| Flag | What it does |
+1. Next to the source file, create the new locale file containing just `{}`, e.g. `locales/fr.json`.
+2. Run `translations-agent --target-locale fr`. Don't use `--dry-run` for this: a dry run writes nothing and saves no progress.
+
+Large files take a long time (one AI call per key, so thousands of keys means thousands of calls). Progress is saved after every key: if the run stops for any reason, run the **same command** again and it continues where it left off. Add one language at a time (`--target-locale fr`, then `--target-locale de`); progress saved for one language never causes keys to be skipped for another.
+
+#### Preview without changing anything
+
+```bash
+translations-agent --dry-run
+```
+
+Runs the whole pipeline, including the AI calls, and prints the report, but writes nothing. A dry run also saves **no progress**, so if it is interrupted it starts over. Keep previews small.
+
+#### Continue after a run stopped
+
+Run the **same command** again. The agent first says why the previous run did not finish, then skips the keys that were already done. Until the run has finished, don't commit or edit the source file: the saved progress is tied to the current commit and source file, and is discarded if either changes.
+
+#### Run in CI or from a script
+
+```bash
+translations-agent --yes --json > translation-report.json
+```
+
+Use the [exit code](#exit-codes) to decide what happens next: `0` means everything was translated, `3` means some keys failed, and `4` means the run stopped early because of a login, billing or model-configuration problem.
+
+### All options
+
+**Choose what to translate**
+
+| Option | What it does |
 |---|---|
-| `--target-locale <code>` | Translate into one locale only (e.g. `--target-locale fr`); every other locale file is left untouched. Translates every key that locale file is missing or has empty, plus keys changed in the source locale. Use it to add a new language — see [Adding a new language](#adding-a-new-language). |
-| `--dry-run` | Run the full pipeline (model calls, validation, scoring) but skip the final disk writes. Report stats are still produced. Progress is not checkpointed in dry-run mode, so an interrupted dry run starts over — the CLI warns about this at startup. |
-| `--yes`, `-y` | Skip the interactive permission prompt. Use for unattended runs (CI, scripts). |
-| `--json` | Emit the final report as JSON on stdout. Progress and tool-call narration are routed to stderr. |
-| `--no-web-validate` | Disable web search validation (enabled by default). Web searches run as one deferred batch after all translations commit; the evidence (queries, sources, summaries) appears in the report but does not affect confidence scores. |
-| `--glossary` | Build a translation glossary from existing locale files during pre-flight. Keys with a single exact match across all target locales skip the AI call entirely (score 100%, no web search). |
-| `--source-locale <code>` | Override auto-detection of the source language (e.g. `--source-locale en-US`). |
-| `--root <path>` | Operate on a directory other than the current working directory. |
-| `--model <name>` | Use a specific model. Takes precedence over the `ANTHROPIC_MODEL` environment variable. Defaults: `gpt-4o-mini` (OpenAI), `claude-opus-4-7` (Anthropic), `us.anthropic.claude-sonnet-4-5-20250929-v1:0` (Bedrock). On Bedrock, pass a Bedrock model or inference-profile id. |
-| `--no-html-report` | Disable HTML report generation. By default, each run writes `reports/translation-report-YYYYMMDD-HHMMSS.html`. |
-| `--no-resume` | Skip loading a saved checkpoint and start from scratch. Progress is still checkpointed for future runs unless `--dry-run` is also set. |
-| `--help`, `-h` | Print the help message. |
+| `--target-locale <code>` | Translate into this one locale only (e.g. `fr`). Every other locale file is left untouched, and bundles without that file are skipped. Translates every key that file is missing or has empty, plus keys changed in the source file. See [Add a new language](#add-a-new-language). |
+| `--source-locale <code>` | Use this locale as the source language instead of auto-detecting it (e.g. `en-US`). |
+| `--root <path>` | The repository to work on. Default: the current folder. |
+| `--glossary` | Build a glossary from your existing translations first. A key whose source text has a known, consistent translation in every target locale is written directly, without an AI call. |
 
+**Control the run**
 
----
+| Option | What it does |
+|---|---|
+| `--yes`, `-y` | Start without asking for confirmation. Required in containers, CI and scripts. |
+| `--dry-run` | Do everything except write files. Prints the full report. Saves no progress, so an interrupted dry run starts over (the agent warns about this at startup). |
+| `--no-resume` | Ignore saved progress and start from the beginning. Progress is still saved for the next run. |
+| `--model <name>` | Use a specific model instead of the provider's default (see [Providers](#providers)). On Bedrock this must be a Bedrock model or inference-profile id. |
 
-## Important: Git Tracking Requirements
+**Output**
 
-The agent **detects changed keys by diffing your source locale file against the last git commit**. For the agent to see your changes, you must commit them to git before running it.
+| Option | What it does |
+|---|---|
+| `--json` | Print the final report as one JSON object on stdout; progress messages go to stderr. |
+| `--no-html-report` | Don't write the HTML report (by default each run writes `reports/translation-report-YYYYMMDD-HHMMSS.html`). |
+| `--no-web-validate` | Skip the web search step. By default, after translating, the agent searches the web for each translation and attaches the evidence to the report for reviewers. It does not change any translation or score. |
+| `--help`, `-h` | Print the list of options. |
 
-### What works ✓
-- Source locale file is committed to git, you edit it locally, and run the agent
-- Source locale file is newly added (never committed) — all keys are treated as "added"
+### Environment variables
 
-### What doesn't work ✗
-- Source locale file has changes but is **not committed** (only in working tree)
-- Source locale file exists in working tree but was never added to git
-- You expect changes to be detected from a **different branch** or **remote** without checking them out locally first
+Set these in `.env` (Option B) or pass them with `-e` (Option A). Configure only one provider.
 
-### In a Container
+| Variable | What it does |
+|---|---|
+| `OPENAI_API_KEY` | Use OpenAI. Default model: `gpt-4o-mini`. |
+| `ANTHROPIC_API_KEY` | Use Anthropic. Default model: `claude-opus-4-7`. Also used by web validation when you run on Bedrock. |
+| `CLAUDE_CODE_USE_BEDROCK=1` | Use Anthropic models through Amazon Bedrock, authenticated with AWS credentials. Default model: `us.anthropic.claude-sonnet-4-5-20250929-v1:0`. |
+| `AWS_REGION` and AWS credentials | Required with Bedrock. Credentials come from the standard AWS chain: `AWS_PROFILE` (including SSO), or `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` / `AWS_SESSION_TOKEN`. |
+| `ANTHROPIC_MODEL` | Model for Anthropic or Bedrock when `--model` is not given. |
+| `DEBUG_TRACE=1` | Anthropic or Bedrock: print the Claude SDK's debug output (lines prefixed `[sdk]`). |
+| `CLAUDE_CODE_MAX_RETRIES` | Anthropic or Bedrock: how often the SDK retries a failed call before the agent sees the error. Default here: `2`. |
 
-When running in Podman/Docker, be especially careful:
+### Exit codes
 
-1. **Before mounting the repo** — ensure your source locale file **is committed to git** in the branch you're mounting. The agent runs inside the container and cannot commit for you.
-2. **After editing locally** — if you edit the source file on your host machine, either:
-   - Commit the changes to git before running the container, OR
-   - Use `--no-resume` to force a fresh detection run (in case a stale checkpoint is hiding new changes)
-3. **Check git state** — if you're unsure, run a dry-run first to see what the agent detects:
-   ```bash
-   podman run --rm -v /path/to/your-app:/repo \
-     -e ANTHROPIC_API_KEY=sk-ant-your-key-here \
-     translations-agent --dry-run --yes
-   ```
-   Inspect the "Total changed source-locale keys" in the output.
+| Code | Meaning | What to do |
+|---|---|---|
+| `0` | Finished. Every key was translated, or there was nothing to translate. | Review and commit. |
+| `1` | Could not run: not a git repository, invalid JSON in a locale file, unknown or missing `--target-locale` value, no provider configured, or a crash. | Read the printed message. |
+| `2` | Internal error: the run produced no report. | Re-run; progress is saved. |
+| `3` | Finished, but some keys failed. They are listed under `FAILED (not translated)`. | Re-run the same command to retry only those keys. |
+| `4` | Stopped early: a login, billing or model-configuration problem that retrying cannot fix. | Follow the printed hint (e.g. renew your AWS login), then re-run the same command. |
+| `129` / `130` / `143` | Stopped from outside: terminal closed / Ctrl-C / terminated (CI or container timeout, `kill`). | Re-run the same command to continue. |
 
-### Debug if Keys Aren't Detected
+### Files the agent writes in your repository
 
-Inside the container (or your repo):
-```bash
-# See if the source file is tracked by git
-git ls-files locales/en.json
+| Path | What it is |
+|---|---|
+| Your locale files | The translations. |
+| `.translations-agent/state.json` | Saved progress. Deleted when a run finishes with every key done. |
+| `.translations-agent-usage.json` | Token usage totals across runs. |
+| `reports/translation-report-*.html` | One report per run (unless `--no-html-report`). |
 
-# See the last committed version
-git show HEAD:locales/en.json | head -10
-
-# See the current working tree version
-cat locales/en.json | head -10
-
-# Check recent commits
-git log -3 --oneline
-```
-
-If the committed and working-tree versions are identical, no changes will be detected. Commit your edits to git first.
-
-### Examples
-
-```bash
-# Basic run — detect provider from .env, translate changed keys
-translations-agent
-
-# Preview without writing (good for PRs / CI gates)
-translations-agent --dry-run --yes
-
-# Machine-readable report for piping into jq, GitHub Actions, etc.
-translations-agent --dry-run --yes --json | jq '.flaggedForReview'
-
-# Use a cheaper model
-translations-agent --model gpt-4o-mini
-
-# Operate on a repo in another folder
-translations-agent --root ../my-app
-
-# Force a specific source locale and disable web validation
-translations-agent --source-locale en-US --no-web-validate
-
-# Start from scratch, ignoring any saved checkpoint
-translations-agent --no-resume
-
-# Fill in everything missing from French only (e.g. a newly added language)
-translations-agent --target-locale fr
-```
+You will usually want to add the last three to your `.gitignore`.
 
 ---
 
-## Adding a new language
+## When a run stops: failures and resuming
 
-A normal run translates only the keys that **changed** in the source locale file since the last commit. A newly added language has no such changes, so a normal run finds nothing to do for it. Use `--target-locale` instead:
+### Saved progress
 
-1. Create the new locale file next to the source file, containing just `{}` (e.g. `locales/fr.json`).
-2. Run `translations-agent --target-locale fr` (no `--dry-run` — a dry run writes nothing and saves no progress).
+Every run except a dry run saves its progress to `.translations-agent/state.json` after each key. If a run is interrupted, stops early or ends with failed keys, running the same command again continues where it left off: keys that are already done are skipped, and the agent first prints why the previous run did not finish.
 
-The run:
+Saved progress belongs to the current commit and source file contents. If you commit or edit the source file between runs, it is discarded and the next run starts fresh. Use `--no-resume` to start from the beginning on purpose.
 
-- works on `fr.json` only — every other locale file, in every bundle, is left untouched (bundles without a `fr.json` are skipped);
-- translates every source key that `fr.json` does not have, or has as an empty string, plus any keys changed in the source file since the last commit. Existing translations are never overwritten unless their source text changed;
-- saves progress after every key. If it stops — a timeout, an expired login, Ctrl-C, a closed laptop — run the **same command** again and it continues where it left off. Keys already written to `fr.json` are not translated again.
+### Failed keys
 
-For a large file (thousands of keys) expect a long run; see [Failure reasons](#failure-reasons) for what is printed if it stops early. Add one language at a time: run `--target-locale fr`, then `--target-locale de`. Progress saved for one language never causes keys to be skipped for another.
+On every provider, each key is tried up to two times. A key that still fails is never silently dropped and never crashes the run. Instead the run:
 
----
-
-## What it does (and what it doesn't)
-
-**Does:**
-
-- Detects added and modified keys in your source-locale JSON since `HEAD`.
-- Translates each changed key into every target locale present in the same directory.
-- Processes all target locales for a given key in a single AI reasoning turn (efficient batching).
-- Preserves placeholders (`{{var}}`, `{var}`, `${var}`, `%s`, `%d`), ICU plural/select syntax, HTML tags, and escape sequences.
-- Applies per-locale grammar rules (formality, spelling, anti-patterns) defined in `data/locale-rules.json`.
-- Scores each translation; low-confidence translations get a sibling `<key>__needsReview: true` flag rather than being dropped.
-- Validates terminology against live web sources (unless `--no-web-validate`), run as one deferred batch after translation; the evidence is attached to the report for human reviewers.
-- Builds a translation glossary from existing locale files when `--glossary` is set.
-  Keys whose source value exactly matches a glossary entry across every target locale
-  are committed directly without an AI call, scored at 100% confidence.
-- Saves a checkpoint after each key group so a crashed or interrupted run can resume where it left off.
-- Writes atomically (tmp + rename), so a crash mid-write leaves the original file intact.
-- Writes a token usage ledger to `.translations-agent-usage.json` in your repo root.
-
-**Does not:**
-
-- Modify application code, refactor, or rename keys.
-- Translate from a non-source locale.
-- Delete existing keys.
-- Re-translate keys whose values did not change.
-- Stay interactive — it exits after one run by design.
-
----
-
-## Output and review workflow
-
-After a run, the CLI prints a report showing:
-
-- Detected bundles (each directory containing source-locale JSON is its own bundle).
-- Total changed keys, translated automatically, flagged for review.
-- Updated files.
-- Review queue — keys written with `__needsReview: true` and the reason.
-- Failed key groups (if any) — groups that never committed, with the reason.
-- Token usage for this run and cumulative totals.
-
-### Failed key groups
-
-On every provider (OpenAI, Anthropic, Anthropic via Bedrock), each key group is attempted up to two times. If a group still fails to commit (agent stall, API/network error such as a rate limit, per-turn timeout), the run never silently drops it and does not crash. Instead it:
-
-- lists the group under a `FAILED (not translated)` section in the report (a `failedGroups` array in `--json` mode),
-- keeps the checkpoint, so the next run retries only the failed groups,
-- exits with code **3** instead of 0, so CI gates catch partial runs.
+- lists it under `FAILED (not translated)` in the report (a `failedGroups` array in `--json` mode),
+- keeps the saved progress, so the next run retries only the failed keys,
+- exits with code `3`, so CI catches partial runs.
 
 ### Failure reasons
 
@@ -274,36 +202,37 @@ Every failure is printed with a category, and with whether it came from outside 
 
 | Category | Typical cause | What the run does |
 |---|---|---|
-| `LOGIN / CREDENTIALS` | Invalid API key, expired AWS/Bedrock session | **Stops early** (exit code 4) — every other group would fail the same way |
-| `BILLING / QUOTA` | Out of credit, quota exhausted | **Stops early** (exit code 4) |
-| `CONFIGURATION` | Unknown model id, model not enabled for the account/region | **Stops early** (exit code 4) |
-| `RATE LIMIT` | Too many requests, Bedrock throttling | Waits 30s, then retries the group |
-| `PROVIDER ERROR` | Provider overloaded or down (5xx) | Waits 15s, then retries the group |
-| `NETWORK` | Connection lost, DNS failure | Waits 10s, then retries the group |
-| `NO RESPONSE` | Nothing for 30s (could be either side) | Retries the group |
-| `AGENT` | The model ended without committing a translation | Retries the group |
+| `LOGIN / CREDENTIALS` | Invalid API key, expired AWS/Bedrock session | **Stops early** (exit code `4`): every other key would fail the same way |
+| `BILLING / QUOTA` | Out of credit, quota exhausted | **Stops early** (exit code `4`) |
+| `CONFIGURATION` | Unknown model id, model not enabled for the account or region | **Stops early** (exit code `4`) |
+| `RATE LIMIT` | Too many requests, Bedrock throttling | Waits 30s, then retries the key |
+| `PROVIDER ERROR` | Provider overloaded or down | Waits 15s, then retries the key |
+| `NETWORK` | Connection lost, DNS failure | Waits 10s, then retries the key |
+| `NO RESPONSE` | No answer for 30s (could be either side) | Retries the key |
+| `AGENT` | The model finished without saving a translation | Retries the key |
 
-When the run stops early, it prints what happened, what to do (e.g. renew the AWS login), how many key groups are saved, and that re-running the same command continues from there.
+When the run stops early, it prints what happened, what to do (e.g. renew your AWS login), how many keys are saved and how many were not attempted, and that re-running the same command continues from there.
 
-If the run is stopped from outside — Ctrl-C (exit code 130), a closed terminal (129), or a CI/container timeout or `kill` (143) — it prints the same progress summary before exiting. A hard kill, crash or power loss cannot be intercepted; in that case the next run reports that the previous one ended unexpectedly, with the time progress was last saved. In every case the next run starts by saying why the previous one did not finish.
+If the run is stopped from outside (Ctrl-C, a closed terminal, a CI or container timeout, `kill`), it prints the same progress summary before exiting. A hard kill, crash or power loss cannot be intercepted; in that case the next run says that the previous one ended unexpectedly, and when progress was last saved.
 
-A confidence score below 0.85 produces an `__needsReview: true` sibling key. The translation is still written (best-effort), but you should treat it as a draft. Search your locales for `__needsReview` after a run, fix or accept each one, and delete the flag.
+---
 
-By default, each successful run also writes an interactive HTML report to:
+## Output and review
 
-`reports/translation-report-YYYYMMDD-HHMMSS.html`
+After a run, the agent prints a report with:
 
-Use `--no-html-report` to skip this artifact.
+- the bundles it found, and the source and target locales,
+- how many keys were translated automatically and how many were flagged for review,
+- the files it updated,
+- the review queue: keys written with a `__needsReview` flag, and why,
+- failed keys (if any), with the reason,
+- token usage for this run and across all runs.
 
-The HTML report includes per-locale web validation context when captured during the run:
+**Review flags.** Each translation gets a confidence score. Below 0.85, the translation is still written, as a best-effort draft, together with a sibling key `<key>__needsReview: "true"`. After a run, search your locale files for `__needsReview`, fix or accept each translation, and delete the flag.
 
-- Web search queries
-- Source/reference links found during web search
-- Evidence summaries returned by the search step
+**HTML report.** Each run writes `reports/translation-report-YYYYMMDD-HHMMSS.html` (skip with `--no-html-report`). With web validation on, it also shows, per locale, the web searches made, the sources found and a summary of the evidence. Web validation gives reviewers real-world references; it never changes a translation, a score or a review flag. It runs as one batch after all translations are saved (`→ Running deferred web searches…`).
 
-Web validation is evidence-only: it gives reviewers real-world references to judge a translation against, but it does not change the confidence score or the `__needsReview` decision. The searches run as a single batched step after all translations have committed (you'll see `→ Running deferred web searches…` in the output), so they never slow down or interfere with the agent loop.
-
-In `--json` mode, the same data lands on stdout as a single JSON object — useful for PR bots and CI gates:
+**JSON report.** With `--json`, the same data is printed to stdout as one JSON object, which is useful for PR bots and CI:
 
 ```json
 {
@@ -320,48 +249,85 @@ In `--json` mode, the same data lands on stdout as a single JSON object — usef
 }
 ```
 
+When keys failed, the object also has a `failedGroups` array. When the run stopped early, it has a `stoppedEarly` object with the `category`, `message` and `hint`.
+
 ---
 
-## Checkpoint and resume
+## Providers
 
-Each non-dry-run execution saves a checkpoint to `.translations-agent/state.json` in your target repository. If a run is interrupted (crash, timeout, Ctrl-C), stops early (exit code 4) or ends with failed key groups (exit code 3), the next run automatically picks up from where it left off — already-committed key groups are skipped — and first prints why the previous run did not finish. The checkpoint is deleted only when every group has committed successfully.
+| Provider | How to select | Default model |
+|---|---|---|
+| OpenAI | Set `OPENAI_API_KEY` | `gpt-4o-mini` |
+| Anthropic (direct API) | Set `ANTHROPIC_API_KEY` | `claude-opus-4-7` |
+| Anthropic via Amazon Bedrock | Set `CLAUDE_CODE_USE_BEDROCK=1` plus AWS credentials and `AWS_REGION` | `us.anthropic.claude-sonnet-4-5-20250929-v1:0` |
 
-The checkpoint is tied to the current HEAD commit and source file contents. If you commit new changes or edit the source locale between runs, the checkpoint is discarded and the run starts fresh.
+The model is chosen in this order: `--model`, then `ANTHROPIC_MODEL` (Anthropic and Bedrock only), then the provider default.
 
-Use `--no-resume` to force a full restart regardless of any saved checkpoint.
+If OpenAI and Anthropic/Bedrock are both configured, the agent asks which one to use at startup, even with `--yes`.
+
+**Amazon Bedrock notes**
+
+- No `ANTHROPIC_API_KEY` is needed for translation. Authentication uses the standard AWS credential chain (environment variables, shared profile or SSO).
+- The model must be a Bedrock model or inference-profile id (e.g. `us.anthropic.claude-sonnet-4-5-20250929-v1:0`), not a bare Anthropic model name.
+- An expired AWS session (common with SSO) stops the run with `LOGIN / CREDENTIALS`. Renew the login (e.g. `aws sso login`) and run the same command again; progress is kept.
+- **Web validation is the one exception to "no API key needed".** It calls the Anthropic API directly, not Bedrock, so it needs `ANTHROPIC_API_KEY`. With Bedrock-only credentials, translations complete normally but the report shows `(web search failed)` for each locale. Either set `ANTHROPIC_API_KEY` as well (this does not trigger the provider question) or pass `--no-web-validate`.
+
+---
+
+## What it does (and what it doesn't)
+
+**Does:**
+
+- Finds keys added or changed in the source locale file since the last commit, or, with `--target-locale`, every key a locale file is missing.
+- Translates each key into every target locale in the same folder (or only the `--target-locale`), handling all target locales of a key in a single AI call.
+- Preserves placeholders (`{{var}}`, `{var}`, `${var}`, `%s`, `%d`), ICU plural/select syntax, HTML tags and escape sequences.
+- Applies per-locale rules (formality, spelling, anti-patterns) from `data/locale-rules.json`.
+- Scores each translation and flags low-confidence ones with `__needsReview` instead of dropping them.
+- Optionally reuses existing translations through a glossary (`--glossary`).
+- Saves progress after every key, and names the reason whenever a run stops.
+- Writes files atomically (temporary file + rename), so a crash mid-write leaves the original file intact.
+
+**Does not:**
+
+- Modify application code, refactor or rename keys.
+- Translate from a locale other than the source.
+- Delete existing keys.
+- Overwrite a translation whose source text did not change.
+- Stay running: it exits after one run.
 
 ---
 
 ## Security model
 
-The agent runs against your real filesystem and your git config, so the tool was built with the principle of least privilege:
+The agent runs against your real files and git repository, so it is built on least privilege:
 
-- **No shell access.** The agent has no `Bash`, `Exec`, or `Shell` tool. It cannot run arbitrary commands.
-- **No raw file writes.** Locale JSON is written only through the `commit_bundle` MCP tool, which runs a server-side placeholder structure check before persisting. Updates that lose or break a placeholder are rejected.
-- **No file reads.** The agent has no file-read tool at all. Everything it needs (source text, placeholders, domain, per-locale rules) is embedded in the per-group prompt by the deterministic pre-flight. It cannot read arbitrary files in your repo.
-- **Atomic writes.** Each locale file is written via `tmp + rename`, so a crash mid-write leaves the original intact.
-- **Git diff is the source of truth.** Deterministic pre-flight (not the AI) decides which keys to translate. The agent can only act on the queue it is handed.
-- **Dry-run available.** `--dry-run` runs every model call and validator but skips disk writes, so you can preview the full report before applying.
+- **No shell access.** The AI has no tool to run commands.
+- **No raw file writes.** Locale files are written only through the `commit_bundle` tool, which checks placeholders before saving and rejects translations that lose or break one.
+- **No file reads.** The AI cannot read files. Everything it needs (source text, placeholders, locale rules) is put into its prompt by the CLI.
+- **Atomic writes.** A crash mid-write leaves the original file intact.
+- **The CLI decides what to translate**, not the AI: the git diff, or the missing keys with `--target-locale`. The AI can only act on the keys it is handed.
+- **Dry run available.** `--dry-run` runs everything but writes nothing.
 
 ---
 
 ## Troubleshooting
 
-| Symptom | Where to look |
+| Symptom | What to check |
 |---|---|
-| Translations look wrong | Check `data/locale-rules.json` for the target locale — the agent relies on those rules. |
-| `commit_bundle` keeps rejecting | A `{{placeholder}}` was lost during translation. Inspect the source file and the rejection reason. |
-| Unexpected work queue | The queue size is printed to stderr at the end of pre-flight, before the agent loop starts. |
-| Provider not selected | Confirm the correct key is exported. More than one configured provider (both API keys, or a key plus `CLAUDE_CODE_USE_BEDROCK=1`) triggers the interactive choice prompt. |
-| Exit code 3 / `FAILED (not translated)` section | One or more key groups never committed after two attempts (agent stall, SDK error, timeout). The checkpoint is kept — re-run the agent to retry only the failed groups. |
-| Exit code 4 / `STOPPED EARLY` | A problem outside the script that retrying cannot fix: login/credentials, billing/quota, or model configuration. Follow the printed hint (e.g. renew the AWS login), then re-run the same command — progress is checkpointed. See [Failure reasons](#failure-reasons). |
-| Exit code 129 / 130 / 143 | The run was stopped from outside (terminal closed / Ctrl-C / terminated by CI, a container runtime or `kill`). Re-run the same command to continue. |
-| `Agent finished without emitting a report` (exit code 2) | The report is built by the CLI after the agent loop, so this indicates an internal error in the run itself, not a stalled group (per-group failures exit with code 3 instead). Check stderr for errors from `commit_bundle` or the report step, and re-run — progress is checkpointed. |
-| Agent stalls or emits nothing (Anthropic) | Set `DEBUG_TRACE=1` to stream the Claude Agent SDK's debug output to stderr (prefixed `[sdk]`) and see what the CLI subprocess is doing. |
-| Bedrock model errors | On Bedrock, `--model` / `ANTHROPIC_MODEL` must be a Bedrock model or inference-profile id (e.g. `us.anthropic.claude-sonnet-4-5-20250929-v1:0`), and AWS credentials plus `AWS_REGION` must be set. |
-| Report shows `(web search failed)` on every locale | Web validation calls the Anthropic Messages API directly and needs `ANTHROPIC_API_KEY` — Bedrock-only credentials cannot authenticate it. Set the key alongside your Bedrock config, or pass `--no-web-validate`. Translations themselves are unaffected. |
-| Checkpoint not resuming | HEAD SHA or a source file changed since the last run — the stale checkpoint is deleted automatically and a fresh run begins. |
-| Run starts over unexpectedly | Check if `--no-resume` or `--dry-run` is set; both skip checkpoint loading. |
+| `No translation changes detected` | The agent compares the source file with the last commit. If you already committed your edits, there is nothing to compare: run the agent before committing source changes. To fill in keys that are simply missing from a locale file, use `--target-locale <code>`. |
+| A new language gets nothing | A normal run only translates source *changes*. Use `--target-locale <code>` (see [Add a new language](#add-a-new-language)). |
+| `No "xx" locale file found` | Create `xx.json` (containing `{}`) next to the source file, or check the spelling; the message lists the locales that exist. |
+| The run asks which provider to use, or waits forever in a container | More than one provider is configured. Remove all but one. |
+| Exit code `4` / `STOPPED EARLY` | Login, billing or model configuration. Follow the printed hint, then re-run the same command. See [Failure reasons](#failure-reasons). |
+| Exit code `3` / `FAILED (not translated)` | Some keys failed twice. Re-run the same command to retry only those. |
+| Exit code `129` / `130` / `143` | Stopped from outside (terminal closed / Ctrl-C / terminated). Re-run the same command to continue. |
+| Exit code `2` / `Agent finished without emitting a report` | Internal error in the run itself. Check the printed errors and re-run; progress is saved. |
+| The run starts over instead of continuing | `--dry-run` and `--no-resume` both ignore saved progress, and committing or editing the source file between runs discards it. |
+| `commit_bundle` keeps rejecting | A placeholder such as `{{name}}` was lost in translation. The rejection reason names it. |
+| Translations look wrong | Check the rules for that locale in `data/locale-rules.json`. |
+| Bedrock model errors (`CONFIGURATION`) | On Bedrock, `--model` / `ANTHROPIC_MODEL` must be a Bedrock model or inference-profile id, and `AWS_REGION` must be set. |
+| Report shows `(web search failed)` on every locale | On Bedrock, web validation needs `ANTHROPIC_API_KEY`. Set it, or pass `--no-web-validate`. Translations are unaffected. |
+| The agent seems stuck (Anthropic or Bedrock) | Set `DEBUG_TRACE=1` to see what the Claude SDK is doing. |
 
 ---
 
