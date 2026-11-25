@@ -4,14 +4,20 @@ import { createHash } from "node:crypto";
 
 // ── Types ──────────────────────────────────────────────────────────────────────
 
+export type CompletedGroup = { bundleId: string; keyPath: string; locales?: string[] };
+
 export type Checkpoint = {
   schema: 1;
   timestamp: string;
   headSha: string;
   /** bundleId → SHA-256 of source file contents at run start */
   sourceDigests: Record<string, string>;
-  /** Key groups that have been fully committed in this run */
-  completed: Array<{ bundleId: string; keyPath: string }>;
+  /**
+   * Key groups that have been fully committed. `locales` lists the target
+   * locales the commit covered (a --target-locale run covers only one);
+   * entries from older checkpoints have none and cover every locale.
+   */
+  completed: CompletedGroup[];
   /**
    * Why the run that wrote this checkpoint stopped, when it could tell
    * (outside signal, login/quota failure, failed groups). Absent after a hard
@@ -100,6 +106,34 @@ export function isCheckpointValid(
     if (currentSourceDigests[bundleId] !== digest) return false;
   }
   return true;
+}
+
+// ── Resume filter ──────────────────────────────────────────────────────────────
+
+/**
+ * Drops the tasks a checkpoint already completed. A task is one key for one
+ * target locale, so a key completed for "fr" is still translated for "de".
+ */
+export function filterCompletedTasks<T extends { bundleId: string; keyPath: string; targetLocale: string }>(
+  tasks: T[],
+  completed: CompletedGroup[],
+): T[] {
+  const done = new Map<string, Set<string> | "all">();
+  for (const c of completed) {
+    const key = `${c.bundleId}::${c.keyPath}`;
+    const prev = done.get(key);
+    if (prev === "all" || !c.locales) {
+      done.set(key, "all");
+      continue;
+    }
+    const locales = prev ?? new Set<string>();
+    for (const l of c.locales) locales.add(l);
+    done.set(key, locales);
+  }
+  return tasks.filter((t) => {
+    const d = done.get(`${t.bundleId}::${t.keyPath}`);
+    return d === undefined || (d !== "all" && !d.has(t.targetLocale));
+  });
 }
 
 // ── Digest helper ──────────────────────────────────────────────────────────────

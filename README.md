@@ -106,7 +106,8 @@ If more than one provider is configured (e.g. both API keys, or an OpenAI key pl
 
 | Flag | What it does |
 |---|---|
-| `--dry-run` | Run the full pipeline (model calls, validation, scoring) but skip the final disk writes. Report stats are still produced. Progress is not checkpointed in dry-run mode. |
+| `--target-locale <code>` | Translate into one locale only (e.g. `--target-locale fr`); every other locale file is left untouched. Translates every key that locale file is missing or has empty, plus keys changed in the source locale. Use it to add a new language — see [Adding a new language](#adding-a-new-language). |
+| `--dry-run` | Run the full pipeline (model calls, validation, scoring) but skip the final disk writes. Report stats are still produced. Progress is not checkpointed in dry-run mode, so an interrupted dry run starts over — the CLI warns about this at startup. |
 | `--yes`, `-y` | Skip the interactive permission prompt. Use for unattended runs (CI, scripts). |
 | `--json` | Emit the final report as JSON on stdout. Progress and tool-call narration are routed to stderr. |
 | `--no-web-validate` | Disable web search validation (enabled by default). Web searches run as one deferred batch after all translations commit; the evidence (queries, sources, summaries) appears in the report but does not affect confidence scores. |
@@ -192,7 +193,27 @@ translations-agent --source-locale en-US --no-web-validate
 
 # Start from scratch, ignoring any saved checkpoint
 translations-agent --no-resume
+
+# Fill in everything missing from French only (e.g. a newly added language)
+translations-agent --target-locale fr
 ```
+
+---
+
+## Adding a new language
+
+A normal run translates only the keys that **changed** in the source locale file since the last commit. A newly added language has no such changes, so a normal run finds nothing to do for it. Use `--target-locale` instead:
+
+1. Create the new locale file next to the source file, containing just `{}` (e.g. `locales/fr.json`).
+2. Run `translations-agent --target-locale fr` (no `--dry-run` — a dry run writes nothing and saves no progress).
+
+The run:
+
+- works on `fr.json` only — every other locale file, in every bundle, is left untouched (bundles without a `fr.json` are skipped);
+- translates every source key that `fr.json` does not have, or has as an empty string, plus any keys changed in the source file since the last commit. Existing translations are never overwritten unless their source text changed;
+- saves progress after every key. If it stops — a timeout, an expired login, Ctrl-C, a closed laptop — run the **same command** again and it continues where it left off. Keys already written to `fr.json` are not translated again.
+
+For a large file (thousands of keys) expect a long run; see [Failure reasons](#failure-reasons) for what is printed if it stops early. Add one language at a time: run `--target-locale fr`, then `--target-locale de`. Progress saved for one language never causes keys to be skipped for another.
 
 ---
 
