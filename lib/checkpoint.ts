@@ -12,6 +12,12 @@ export type Checkpoint = {
   sourceDigests: Record<string, string>;
   /** Key groups that have been fully committed in this run */
   completed: Array<{ bundleId: string; keyPath: string }>;
+  /**
+   * Why the run that wrote this checkpoint stopped, when it could tell
+   * (outside signal, login/quota failure, failed groups). Absent after a hard
+   * kill, crash or power loss — the next run reports that instead.
+   */
+  lastStop?: { reason: string; at: string };
 };
 
 // ── Paths ──────────────────────────────────────────────────────────────────────

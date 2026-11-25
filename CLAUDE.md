@@ -15,7 +15,7 @@ A Node CLI does deterministic pre-flight (scan → git-diff → flatten work que
 ### agent/
 | File | Purpose |
 |---|---|
-| [agent/index.ts](agent/index.ts) | CLI entry: flag parsing, permission prompt, pre-flight, glossary build (`--glossary`), checkpoint load/save, per-group agent loop shared by all providers (glossary bypass, then `runGroupWithRetry` for retry and failed-group tracking), `runAnthropicGroup`, token ledger update, HTML report write, exit (code 3 on failed groups) |
+| [agent/index.ts](agent/index.ts) | CLI entry: flag parsing, permission prompt, pre-flight, glossary build (`--glossary`), checkpoint load/save, per-group agent loop shared by all providers (glossary bypass, then `runGroupWithRetry` for retry and failed-group tracking), `runAnthropicGroup`, token ledger update, HTML report write, exit (code 3 on failed groups, 4 when a fatal outside failure stops the run early), signal handlers (SIGINT/SIGTERM/SIGHUP print progress and record `lastStop`) |
 | [agent/group-runner.ts](agent/group-runner.ts) | `runGroupWithRetry()` — provider-agnostic per-group retry (`GROUP_MAX_ATTEMPTS = 2`) that decides success from `committedGroups`; `GroupRunOutcome`/`TokenUsage` types returned by each provider's runner |
 | [agent/tools.ts](agent/tools.ts) | Re-export shim — delegates to `tools-openai.ts` or `tools-anthropic.ts` |
 | [agent/tools-core.ts](agent/tools-core.ts) | Shared MCP handler logic (`makeHandlers(deps)`), all type definitions (`Task`, `Update`, `ReportStats`, HTML report types); `ServerDeps` includes `glossary?: GlossaryEntry[]` and `resolvedFromGlossary?: Set<string>` for the glossary bypass fast path |
@@ -39,7 +39,8 @@ A Node CLI does deterministic pre-flight (scan → git-diff → flatten work que
 | [lib/confidence-scorer.ts](lib/confidence-scorer.ts) | `scoreConfidence({webScore?, localeScore, structureScore})` → `{total, tier, components}` |
 | [lib/locale-validator.ts](lib/locale-validator.ts) | `validateLocale(translation, locale)` → `{issues[], score}` |
 | [lib/trace.ts](lib/trace.ts) | `TraceRegistry` — issues and verifies pipeline step tokens (reserved for future use) |
-| [lib/checkpoint.ts](lib/checkpoint.ts) | `loadCheckpoint`, `saveCheckpoint`, `deleteCheckpoint`, `isCheckpointValid`, `digestContents` — crash-resume state stored at `.translations-agent/state.json` |
+| [lib/checkpoint.ts](lib/checkpoint.ts) | `loadCheckpoint`, `saveCheckpoint`, `deleteCheckpoint`, `isCheckpointValid`, `digestContents` — crash-resume state stored at `.translations-agent/state.json`; optional `lastStop` records why the previous run stopped |
+| [lib/failure-classifier.ts](lib/failure-classifier.ts) | `classifyFailure(RunFailure)` → `{category, label, source, fatal, hint}`; `formatFailure()` — turns a provider error (HTTP status, provider code, Claude SDK error type, message) into a console reason such as `LOGIN / CREDENTIALS (outside the script): …` |
 
 ### Other directories
 | Path | Purpose |
@@ -50,7 +51,7 @@ A Node CLI does deterministic pre-flight (scan → git-diff → flatten work que
 | [fixtures/sample-repo/](fixtures/sample-repo/) | Minimal git repo with locale files — used by smoke tests and integration tests |
 | [docs/](docs/) | Postmortems and design notes (e.g. `postmortem-alternating-group-stall.md` — the shared-MCP-server bug behind invariant 8) |
 | [test/lib/](test/lib/) | Unit tests for all `lib/` modules (`confidence-scorer`, `domain-classifier`, `flatten-json`, `glossary`, `locale-validator`, `placeholders`, `trace`) |
-| [test/integration/](test/integration/) | Integration tests: `locale-writer.test.ts`, `preflight.test.ts` |
+| [test/integration/](test/integration/) | Integration tests, incl. `cli-failure-reasons.test.ts` — spawns the real CLI against a local fake API (OpenAI, Anthropic, Bedrock error responses) and checks early stop, exit codes and signal handling; no external traffic |
 
 ---
 
@@ -87,6 +88,7 @@ The MCP server (`createSdkMcpServer`) and `allTools` array in the provider build
 8. **Fresh MCP server per Anthropic session.** Never share one in-process MCP server instance across `query()` calls — each session gets its own via `makeServer()`. A shared instance lets a previous session's deferred teardown detach the server from the current session's transport and silently drop MCP responses. See [docs/postmortem-alternating-group-stall.md](docs/postmortem-alternating-group-stall.md).
 9. **Update keyPaths are canonicalized against the current group.** `commit_bundle` maps agent-sent keyPaths that provably refer to the current group (locale-wrapper swap `en.x` → `da.x`, or a prepended target locale) back to `group.keyPath`, and rejects the rest. Everything keyed on the exact keyPath — HTML report cards, `committedGroups`, the checkpoint — depends on this; before it existed, a model that rewrote the wrapper prefix per locale produced reports missing keys, double-committed groups, and poisoned checkpoints (see `test/integration/commit-keypath-canonicalization.test.ts`).
 10. **No silent group skips (all providers).** `committedGroups` (fed by the server-side `onGroupCommitted` callback) is the source of truth for group success — never the agent's output. Every provider's group runner returns a `GroupRunOutcome` instead of throwing, and `index.ts` feeds each group through the shared `runGroupWithRetry` (`agent/group-runner.ts`): a group that fails to commit is retried once (`GROUP_MAX_ATTEMPTS = 2`); if it still fails it lands in the `FAILED (not translated)` report section, the checkpoint is kept, and the process exits with code 3. Don't add provider-specific retry/failure logic to the loop — put provider differences in the runner (see `test/integration/group-retry.test.ts`, `openai-group-failure.test.ts`).
+11. **Every stop says why.** Runners report failures as `RunFailure` (message plus any HTTP status / provider code / Claude SDK error type); `runGroupWithRetry` classifies them (`lib/failure-classifier.ts`). Fatal categories (login, billing, configuration) are not retried and stop the whole run (exit 4) — every later group would fail the same way. Temporary outside problems (rate limit, provider error, network) wait before the retry. Signals (SIGINT/SIGTERM/SIGHUP) print progress and exit 130/143/129. Each stop records `lastStop` in the checkpoint, and the next run prints it before resuming. Note `@openai/agents` installs a SIGTERM handler that exits **0** when it is the only listener — ours must stay registered.
 
 ---
 
@@ -106,6 +108,8 @@ The MCP server (`createSdkMcpServer`) and `allTools` array in the provider build
 - Tool names are prefixed `mcp__localizer__*` in the `toolNames` array
 - Per-group execution: `query({prompt, options: {model, systemPrompt, mcpServers: {localizer: makeServer()}, allowedTools: ["mcp__localizer__commit_bundle"], maxTurns: 5, abortController}})` — fresh MCP server instance per session (invariant 8); a per-session `AbortController` is aborted on every exit path to kill the CLI subprocess deterministically
 - Per-turn timeout: 30s before `commit_bundle`, 8s after (the SDK often stalls waiting for a closing assistant message once the commit has landed). A pre-commit timeout is a failure, not a skip — the outer loop retries the group once, then records it as failed (invariant 10)
+- Provider errors do not throw: the bundled CLI emits a synthetic assistant message with a typed `error` (`authentication_failed`, `billing_error`, `rate_limit`, `server_error`, `invalid_request`) and then a result with `is_error: true`. `failureFromSdkMessage()` (in `tools-anthropic.ts`) reads only those SDK-flagged messages — never the model's own text
+- The CLI also retries failed API calls itself (default 10, with backoff, including 401s) without reporting anything to the stream, so an expired login used to surface as a 30s turn timeout. `runAnthropicGroup` sets `CLAUDE_CODE_MAX_RETRIES=2` for the subprocess unless the user set it
 - Default model: `claude-opus-4-7`
 - Model resolution precedence: `--model` > `ANTHROPIC_MODEL` env var > default
 
@@ -219,6 +223,7 @@ REPO=/path/to/your-app podman-compose run --rm agent --yes
 | `CLAUDE_CODE_USE_BEDROCK=1` | Selects the Anthropic provider via Amazon Bedrock — authenticates with AWS credentials + `AWS_REGION` instead of an API key (default model: `us.anthropic.claude-sonnet-4-5-20250929-v1:0`). |
 | `ANTHROPIC_MODEL` | Model override for the Anthropic provider. Precedence: `--model` > `ANTHROPIC_MODEL` > default. On Bedrock, must be a Bedrock model / inference-profile id. |
 | `DEBUG_TRACE=1` | Anthropic path: passes `--debug` to the Claude CLI subprocess and streams its stderr back, prefixed `[sdk]`. |
+| `CLAUDE_CODE_MAX_RETRIES` | Anthropic path: how often the Claude CLI subprocess retries a failed API call itself. Defaults to `2` here (the CLI's own default is 10) so provider errors surface quickly; our retry loop handles waiting. |
 
 If more than one provider is configured (both API keys, or an OpenAI key plus Bedrock), the CLI prompts for a choice at startup. Copy `.env.example` → `.env` and set one key.
 
@@ -234,6 +239,8 @@ If more than one provider is configured (both API keys, or an OpenAI key plus Be
 | Unexpected work queue | Work queue is printed to stdout at pre-flight end before the agent loop starts — inspect it there |
 | Provider not selected | Confirm the correct key is exported; more than one configured provider (both keys, or a key plus `CLAUDE_CODE_USE_BEDROCK=1`) triggers the interactive choice prompt |
 | Exit code 3 / `FAILED (not translated)` section | One or more key groups never committed after `GROUP_MAX_ATTEMPTS` attempts. Checkpoint is kept — re-run to retry only those groups. Set `DEBUG_TRACE=1` to see what the session was doing |
+| Exit code 4 / `STOPPED EARLY` | A fatal outside failure (login, billing, configuration) — see invariant 11. If a failure is mis-categorised, the patterns live in `lib/failure-classifier.ts` (add a case to `test/lib/failure-classifier.test.ts`) |
+| Exit code 129 / 130 / 143 | Stopped by SIGHUP / SIGINT / SIGTERM; the next run prints the recorded reason before resuming |
 | Agent stalls / emits nothing (Anthropic) | Set `DEBUG_TRACE=1` for SDK stderr traces. If groups fail in an alternating pattern, an MCP server instance is being shared across sessions — see [docs/postmortem-alternating-group-stall.md](docs/postmortem-alternating-group-stall.md) |
 | Checkpoint not resuming | HEAD SHA or source file contents changed since last run — checkpoint is discarded automatically |
 | `Agent finished without emitting a report` | `finalReport` was never set; check for errors in `commit_bundle` calls or agent `maxTurns` exhaustion |

@@ -10,8 +10,9 @@ import { loadCheckpoint, saveCheckpoint, deleteCheckpoint, isCheckpointValid, di
 import { buildWorkQueue } from "./work-queue.js";
 import { buildGroupSystemPrompt } from "./system-prompt.js";
 import { buildOpenAITools, runOpenAIGroup } from "./tools-openai.js";
-import { buildAnthropicServer } from "./tools-anthropic.js";
+import { buildAnthropicServer, failureFromSdkMessage } from "./tools-anthropic.js";
 import { runGroupWithRetry, type GroupRunOutcome, type TokenUsage } from "./group-runner.js";
+import { classifyFailure, formatFailure, type ClassifiedFailure, type RunFailure } from "../lib/failure-classifier.js";
 import { writeHtmlReport } from "./html-report.js";
 import type { HtmlWebSearchEvent, ReportStats, KeyGroupResponse } from "./tools-core.js";
 import { buildGlossary, mergeWithSeed, findExactMatch, type GlossaryEntry } from "../lib/glossary.js";
@@ -200,6 +201,12 @@ async function runAnthropicGroup(opts: {
       tools: [],
       maxTurns: 5,
       abortController,
+      // The bundled CLI retries failed API calls itself (default 10 times, with
+      // backoff, including 401s) and reports nothing to the SDK stream while it
+      // does — an expired login looked like a 30s turn timeout. Keep its own
+      // retries short so the real error surfaces; runGroupWithRetry does the
+      // waiting and retrying. A value the user set explicitly wins.
+      env: { ...process.env, CLAUDE_CODE_MAX_RETRIES: process.env.CLAUDE_CODE_MAX_RETRIES ?? "2" },
       ...(process.env.DEBUG_TRACE
         ? {
             extraArgs: { debug: null },
@@ -224,7 +231,10 @@ async function runAnthropicGroup(opts: {
   const HEARTBEAT_MS = 5_000;
   const iter = q[Symbol.asyncIterator]();
   let commitBundleCalled = false;
-  let failure: string | null = null;
+  let failure: RunFailure | null = null;
+  // The provider's own error (expired login, billing, overload) as reported by
+  // the SDK. More specific than a timeout or a transport error, so it wins.
+  let sdkFailure: RunFailure | null = null;
 
   try {
     while (true) {
@@ -256,13 +266,13 @@ async function runAnthropicGroup(opts: {
             process.stderr.write(`  [agent turn wrapped up after ${turnTimeout / 1000}s — proceeding]\n`);
           } else {
             process.stderr.write(`  [agent turn timed out after ${turnTimeout / 1000}s]\n`);
-            failure = `turn timed out after ${turnTimeout / 1000}s without commit_bundle`;
+            failure = { message: `turn timed out after ${turnTimeout / 1000}s without commit_bundle` };
           }
           break;
         }
         // SDK/transport error (e.g. process died). Surface it to the caller
         // instead of crashing the whole run; other groups can still proceed.
-        failure = (e as Error).message;
+        failure = { message: (e as Error).message };
         break;
       } finally {
         if (timeoutId !== undefined) clearTimeout(timeoutId);
@@ -271,8 +281,11 @@ async function runAnthropicGroup(opts: {
 
       if (iterResult.done) break;
 
-      const message = iterResult.value as { type: string; message?: unknown; subtype?: string };
-      if (message.type === "assistant") {
+      const message = iterResult.value as { type: string; message?: unknown; subtype?: string; error?: string };
+      sdkFailure ??= failureFromSdkMessage(message);
+      if (message.type === "assistant" && message.error) {
+        // SDK-synthesized error text; the retry loop prints it, classified.
+      } else if (message.type === "assistant") {
         const blocks = (message.message as { content: Array<{ type: string; text?: string; name?: string }> }).content;
         for (const block of blocks) {
           if (block.type === "text" && block.text) out(block.text);
@@ -290,10 +303,6 @@ async function runAnthropicGroup(opts: {
         const outputTokens = u.output_tokens ?? 0;
         usage.inputTokens += inputTokens;
         usage.outputTokens += outputTokens;
-        if (message.subtype !== "success") {
-          console.error(`\nAgent ended with: ${message.subtype}`);
-          if (!commitBundleCalled) failure = `agent ended with ${message.subtype}`;
-        }
         break;
       }
     }
@@ -311,7 +320,7 @@ async function runAnthropicGroup(opts: {
     ]);
   }
 
-  return { usage, failure };
+  return { usage, failure: sdkFailure ?? failure };
 }
 
 // ── Token usage ledger ────────────────────────────────────────────────────────
@@ -489,6 +498,17 @@ async function main() {
   if (!cli.noResume && !cli.dryRun && headSha) {
     const saved = await loadCheckpoint(cli.root);
     if (saved && isCheckpointValid(saved, headSha, sourceDigests)) {
+      // A checkpoint only survives a run that did not finish — say why.
+      const savedAt = new Date(saved.timestamp).toLocaleString();
+      info(
+        saved.lastStop
+          ? `  Previous run did not finish: ${saved.lastStop.reason} (${new Date(saved.lastStop.at).toLocaleString()}).`
+          : `  Previous run ended unexpectedly (killed, crashed or the machine shut down); last progress saved ${savedAt}.`,
+      );
+      // This run's own stop reason replaces it; an unexplained death must not
+      // inherit the previous run's reason.
+      delete saved.lastStop;
+      await saveCheckpoint(cli.root, saved);
       const completedSet = new Set(
         saved.completed.map((c) => `${c.bundleId}::${c.keyPath}`),
       );
@@ -501,7 +521,7 @@ async function main() {
         tasks = resumedTasks;
         checkpoint = saved;
       } else {
-        info(`  Checkpoint found but no groups to skip — starting fresh.`);
+        info(`  No key groups were completed before — starting from the first one.`);
         checkpoint = saved;
       }
     } else if (saved) {
@@ -583,9 +603,29 @@ async function main() {
       committedGroups.add(`${bundleId}::${keyPath}`);
       if (checkpoint) {
         checkpoint.completed.push({ bundleId, keyPath });
+        checkpoint.timestamp = new Date().toISOString();
         await saveCheckpoint(cli.root, checkpoint);
       }
     },
+  };
+
+  // ── Stop reporting ───────────────────────────────────────────────────────
+  // Every way the run can stop early (outside signal, login/quota failure,
+  // failed groups) says how far it got and records why in the checkpoint, so
+  // the next run can report it before resuming.
+  const totalGroups = new Set(allTasks.map((t) => `${t.bundleId}::${t.keyPath}`)).size;
+  describeProgress = () => {
+    if (!checkpoint) return cli.dryRun ? "Dry run: nothing was saved." : `${committedGroups.size} key group(s) translated.`;
+    return `Progress saved: ${checkpoint.completed.length} of ${totalGroups} key group(s) translated.`;
+  };
+  recordStop = async (reason: string) => {
+    if (!checkpoint) return;
+    checkpoint.lastStop = { reason, at: new Date().toISOString() };
+    try {
+      await saveCheckpoint(cli.root, checkpoint);
+    } catch {
+      /* best effort — the completed list is already on disk */
+    }
   };
 
   // Build group preview: collapse the cartesian work queue back into the
@@ -627,6 +667,8 @@ async function main() {
   }
 
   let groupNum = 0;
+  // Set when a failure that retrying cannot fix ends the run early.
+  let stoppedBy: ClassifiedFailure | null = null;
   while (true) {
     const { group } = JSON.parse(await handlers.nextKeyGroup()) as { group: (KeyGroupResponse & { newValue: string }) | null };
     if (!group) break;
@@ -655,26 +697,39 @@ async function main() {
       groupKey: `${group.bundleId}::${group.keyPath}`,
       committedGroups,
       runAttempt: () => runAttempt(group),
-      onAttemptFailed: (attempt, maxAttempts, reason) => {
-        info(`  [group ${groupNum}/${groupCount}] attempt ${attempt}/${maxAttempts} failed: ${reason}`);
-        if (attempt < maxAttempts) {
-          info(`  [group ${groupNum}/${groupCount}] retrying (attempt ${attempt + 1}/${maxAttempts})…`);
+      onAttemptFailed: (attempt, maxAttempts, failure, retryInMs) => {
+        info(`  [group ${groupNum}/${groupCount}] attempt ${attempt}/${maxAttempts} failed — ${formatFailure(failure)}`);
+        if (retryInMs !== null) {
+          const when = retryInMs > 0 ? `in ${Math.round(retryInMs / 1000)}s` : "now";
+          info(`  [group ${groupNum}/${groupCount}] retrying ${when} (attempt ${attempt + 1}/${maxAttempts})…`);
         }
       },
     });
     tokenUsage.inputTokens += result.usage.inputTokens;
     tokenUsage.outputTokens += result.usage.outputTokens;
     if (!result.committed) {
+      const failure = result.failure ?? classifyFailure({ message: "agent finished without calling commit_bundle" });
       failedGroups.push({
         bundleId: group.bundleId,
         keyPath: group.keyPath,
         locales: group.locales.map((l) => l.targetLocale),
-        reason: result.failure ?? "agent finished without calling commit_bundle",
+        reason: formatFailure(failure),
       });
+      // Every remaining group would fail the same way (expired login, empty
+      // quota, bad model id) — stop now instead of burning through the queue.
+      if (failure.fatal) {
+        stoppedBy = failure;
+        break;
+      }
     }
   }
-  info(`\n→ Running deferred web searches…`);
-  await handlers.flushWebSearches();
+  if (stoppedBy) {
+    // The provider is unusable right now; deferred web searches would fail too.
+    info(`\n→ Skipping deferred web searches (run stopped early).`);
+  } else {
+    info(`\n→ Running deferred web searches…`);
+    await handlers.flushWebSearches();
+  }
   info(`→ Building report…`);
   await handlers.emitReport();
 
@@ -683,13 +738,19 @@ async function main() {
     // Delete the checkpoint only when every group committed. On partial
     // failure the checkpoint stays, so a re-run retries just the failed
     // groups instead of starting over.
-    if (!cli.dryRun && failedGroups.length === 0) {
+    if (!cli.dryRun && failedGroups.length === 0 && !stoppedBy) {
       await deleteCheckpoint(cli.root);
     }
 
     if (cli.json) {
       // The single piece of content that goes to stdout in JSON mode.
-      const jsonOut = failedGroups.length > 0 ? { ...report, failedGroups } : report;
+      const jsonOut = {
+        ...report,
+        ...(failedGroups.length > 0 ? { failedGroups } : {}),
+        ...(stoppedBy
+          ? { stoppedEarly: { category: stoppedBy.category, message: stoppedBy.message, hint: stoppedBy.hint } }
+          : {}),
+      };
       process.stdout.write(JSON.stringify(jsonOut, null, 2) + "\n");
     } else {
       printReport(report, failedGroups);
@@ -710,7 +771,16 @@ async function main() {
       }
     }
 
+    if (stoppedBy) {
+      await recordStop(formatFailure(stoppedBy));
+      console.error(`\nSTOPPED EARLY — ${formatFailure(stoppedBy)}`);
+      if (stoppedBy.hint) console.error(`  ${stoppedBy.hint}`);
+      console.error(`  ${describeProgress()} ${groupCount - groupNum} key group(s) were not attempted.`);
+      console.error(`  Re-run the same command to continue where it stopped.`);
+      process.exit(EXIT_STOPPED_EXTERNAL);
+    }
     if (failedGroups.length > 0) {
+      await recordStop(`${failedGroups.length} key group(s) failed`);
       console.error(`\nERROR: ${failedGroups.length} key group(s) failed and were NOT translated (see FAILED section above).`);
       console.error(`Progress is checkpointed — re-run the agent to retry only the failed groups.`);
       process.exit(3);
@@ -722,7 +792,42 @@ async function main() {
   process.exit(2);
 }
 
-main().catch((err) => {
-  console.error(`\nFATAL: ${err.stack ?? err}`);
+// ── Exit paths ─────────────────────────────────────────────────────────────────
+
+/** Stopped early by a problem outside the script (login, quota, model id). */
+const EXIT_STOPPED_EXTERNAL = 4;
+
+// Assigned once the run's checkpoint exists; until then there is no progress.
+let describeProgress: () => string = () => "No translations had started yet.";
+let recordStop: (reason: string) => Promise<void> = async () => {};
+
+const SIGNAL_CAUSES: Record<"SIGINT" | "SIGTERM" | "SIGHUP", { cause: string; exitCode: number }> = {
+  SIGINT: { cause: "Ctrl-C was pressed", exitCode: 130 },
+  SIGTERM: { cause: "the process was terminated, e.g. a CI/container timeout or `kill`", exitCode: 143 },
+  SIGHUP: { cause: "the terminal or SSH session was closed", exitCode: 129 },
+};
+
+// Registering these also stops @openai/agents' own SIGTERM handler from
+// exiting with code 0 (it only exits itself when it is the sole listener).
+let stopping = false;
+for (const [signal, { cause, exitCode }] of Object.entries(SIGNAL_CAUSES)) {
+  process.on(signal, async () => {
+    if (stopping) process.exit(exitCode); // second signal: leave immediately
+    stopping = true;
+    console.error(`\nSTOPPED FROM OUTSIDE THE SCRIPT — received ${signal}: ${cause}.`);
+    console.error(`  ${describeProgress()}`);
+    console.error(`  Re-run the same command to continue where it stopped.`);
+    await recordStop(`stopped from outside by ${signal} (${cause})`);
+    process.exit(exitCode);
+  });
+}
+
+main().catch(async (err) => {
+  const failure = classifyFailure({ message: (err as Error)?.message ?? String(err) });
+  console.error(`\nFATAL — ${formatFailure(failure)}`);
+  if (failure.hint) console.error(`  ${failure.hint}`);
+  console.error(`  ${describeProgress()}`);
+  if (failure.source !== "external") console.error((err as Error)?.stack ?? String(err));
+  await recordStop(`crashed: ${formatFailure(failure)}`);
   process.exit(1);
 });
