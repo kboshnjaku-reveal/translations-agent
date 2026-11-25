@@ -243,6 +243,29 @@ On every provider (OpenAI, Anthropic, Anthropic via Bedrock), each key group is 
 - keeps the checkpoint, so the next run retries only the failed groups,
 - exits with code **3** instead of 0, so CI gates catch partial runs.
 
+### Failure reasons
+
+Every failure is printed with a category, and with whether it came from outside the script:
+
+```
+[group 812/6000] attempt 1/2 failed — LOGIN / CREDENTIALS (outside the script): API Error: 403 The security token included in the request is expired
+```
+
+| Category | Typical cause | What the run does |
+|---|---|---|
+| `LOGIN / CREDENTIALS` | Invalid API key, expired AWS/Bedrock session | **Stops early** (exit code 4) — every other group would fail the same way |
+| `BILLING / QUOTA` | Out of credit, quota exhausted | **Stops early** (exit code 4) |
+| `CONFIGURATION` | Unknown model id, model not enabled for the account/region | **Stops early** (exit code 4) |
+| `RATE LIMIT` | Too many requests, Bedrock throttling | Waits 30s, then retries the group |
+| `PROVIDER ERROR` | Provider overloaded or down (5xx) | Waits 15s, then retries the group |
+| `NETWORK` | Connection lost, DNS failure | Waits 10s, then retries the group |
+| `NO RESPONSE` | Nothing for 30s (could be either side) | Retries the group |
+| `AGENT` | The model ended without committing a translation | Retries the group |
+
+When the run stops early, it prints what happened, what to do (e.g. renew the AWS login), how many key groups are saved, and that re-running the same command continues from there.
+
+If the run is stopped from outside — Ctrl-C (exit code 130), a closed terminal (129), or a CI/container timeout or `kill` (143) — it prints the same progress summary before exiting. A hard kill, crash or power loss cannot be intercepted; in that case the next run reports that the previous one ended unexpectedly, with the time progress was last saved. In every case the next run starts by saying why the previous one did not finish.
+
 A confidence score below 0.85 produces an `__needsReview: true` sibling key. The translation is still written (best-effort), but you should treat it as a draft. Search your locales for `__needsReview` after a run, fix or accept each one, and delete the flag.
 
 By default, each successful run also writes an interactive HTML report to:
@@ -280,7 +303,7 @@ In `--json` mode, the same data lands on stdout as a single JSON object — usef
 
 ## Checkpoint and resume
 
-Each non-dry-run execution saves a checkpoint to `.translations-agent/state.json` in your target repository. If a run is interrupted (crash, timeout, Ctrl-C) or ends with failed key groups (exit code 3), the next run automatically picks up from where it left off — already-committed key groups are skipped. The checkpoint is deleted only when every group has committed successfully.
+Each non-dry-run execution saves a checkpoint to `.translations-agent/state.json` in your target repository. If a run is interrupted (crash, timeout, Ctrl-C), stops early (exit code 4) or ends with failed key groups (exit code 3), the next run automatically picks up from where it left off — already-committed key groups are skipped — and first prints why the previous run did not finish. The checkpoint is deleted only when every group has committed successfully.
 
 The checkpoint is tied to the current HEAD commit and source file contents. If you commit new changes or edit the source locale between runs, the checkpoint is discarded and the run starts fresh.
 
@@ -310,6 +333,8 @@ The agent runs against your real filesystem and your git config, so the tool was
 | Unexpected work queue | The queue size is printed to stderr at the end of pre-flight, before the agent loop starts. |
 | Provider not selected | Confirm the correct key is exported. More than one configured provider (both API keys, or a key plus `CLAUDE_CODE_USE_BEDROCK=1`) triggers the interactive choice prompt. |
 | Exit code 3 / `FAILED (not translated)` section | One or more key groups never committed after two attempts (agent stall, SDK error, timeout). The checkpoint is kept — re-run the agent to retry only the failed groups. |
+| Exit code 4 / `STOPPED EARLY` | A problem outside the script that retrying cannot fix: login/credentials, billing/quota, or model configuration. Follow the printed hint (e.g. renew the AWS login), then re-run the same command — progress is checkpointed. See [Failure reasons](#failure-reasons). |
+| Exit code 129 / 130 / 143 | The run was stopped from outside (terminal closed / Ctrl-C / terminated by CI, a container runtime or `kill`). Re-run the same command to continue. |
 | `Agent finished without emitting a report` (exit code 2) | The report is built by the CLI after the agent loop, so this indicates an internal error in the run itself, not a stalled group (per-group failures exit with code 3 instead). Check stderr for errors from `commit_bundle` or the report step, and re-run — progress is checkpointed. |
 | Agent stalls or emits nothing (Anthropic) | Set `DEBUG_TRACE=1` to stream the Claude Agent SDK's debug output to stderr (prefixed `[sdk]`) and see what the CLI subprocess is doing. |
 | Bedrock model errors | On Bedrock, `--model` / `ANTHROPIC_MODEL` must be a Bedrock model or inference-profile id (e.g. `us.anthropic.claude-sonnet-4-5-20250929-v1:0`), and AWS credentials plus `AWS_REGION` must be set. |

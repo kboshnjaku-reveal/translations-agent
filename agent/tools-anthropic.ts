@@ -1,8 +1,50 @@
 import { z } from "zod";
 import { tool, createSdkMcpServer } from "@anthropic-ai/claude-agent-sdk";
 import { makeHandlers, type ServerDeps, type ReportStats, type ToolHandlers } from "./tools-core.js";
+import type { RunFailure } from "../lib/failure-classifier.js";
 
 export type { ServerDeps, ReportStats };
+
+// ── Session failure extraction ─────────────────────────────────────────────────
+
+/**
+ * Extracts why a Claude Agent SDK session failed from one streamed message, or
+ * null if the message reports no failure. The SDK does not throw on provider
+ * errors (expired login, billing, overload): the bundled CLI emits a synthetic
+ * assistant message carrying a typed `error`, then a result with
+ * `is_error: true`. Only those SDK-flagged messages count — the model's own
+ * text never becomes a failure reason.
+ */
+export function failureFromSdkMessage(message: unknown): RunFailure | null {
+  const m = message as {
+    type?: string;
+    error?: string;
+    message?: { content?: Array<{ type: string; text?: string }> };
+    subtype?: string;
+    is_error?: boolean;
+    result?: string;
+    errors?: string[];
+  };
+
+  if (m.type === "assistant" && m.error) {
+    const text = (m.message?.content ?? [])
+      .filter((b) => b.type === "text" && b.text)
+      .map((b) => b.text)
+      .join(" ")
+      .trim();
+    return { message: text || m.error, sdkErrorType: m.error };
+  }
+
+  if (m.type === "result") {
+    if (m.subtype && m.subtype !== "success") {
+      const errors = (m.errors ?? []).filter(Boolean);
+      return { message: errors.length > 0 ? errors.join("; ") : `agent ended with ${m.subtype}` };
+    }
+    if (m.is_error) return { message: m.result || "agent ended with an error" };
+  }
+
+  return null;
+}
 
 // ── Helpers ────────────────────────────────────────────────────────────────────
 

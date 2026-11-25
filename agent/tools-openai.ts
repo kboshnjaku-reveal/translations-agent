@@ -2,6 +2,7 @@ import { z } from "zod";
 import { Agent, run, tool, type Model, type Tool } from "@openai/agents";
 import { makeHandlers, type ServerDeps, type ReportStats, type ToolHandlers } from "./tools-core.js";
 import type { GroupRunOutcome, TokenUsage } from "./group-runner.js";
+import type { RunFailure } from "../lib/failure-classifier.js";
 
 export type { ServerDeps, ReportStats };
 
@@ -43,7 +44,7 @@ export async function runOpenAIGroup(opts: {
   let reader: ReadableStreamDefaultReader<unknown> | undefined;
   let timedOut = false;
   let commitCalled = false;
-  let failure: string | null = null;
+  let failure: RunFailure | null = null;
 
   try {
     streamedResult = await run(agent, prompt, {
@@ -83,15 +84,22 @@ export async function runOpenAIGroup(opts: {
       }
     }
 
-    if (!commitCalled) failure = "agent finished without calling commit_bundle";
+    if (!commitCalled) failure = { message: "agent finished without calling commit_bundle" };
   } catch (e) {
     const message = (e as Error).message ?? String(e);
     if (message === "agent turn timeout") {
       timedOut = true;
       process.stderr.write(`  [agent turn timed out after ${turnTimeoutMs / 1000}s]\n`);
-      failure = `turn timed out after ${turnTimeoutMs / 1000}s without commit_bundle`;
+      failure = { message: `turn timed out after ${turnTimeoutMs / 1000}s without commit_bundle` };
     } else {
-      failure = message;
+      // openai APIError carries the HTTP status and provider error code; they
+      // distinguish e.g. an exhausted quota from a rate limit (both 429).
+      const { status, code } = e as { status?: unknown; code?: unknown };
+      failure = {
+        message,
+        ...(typeof status === "number" ? { status } : {}),
+        ...(typeof code === "string" ? { code } : {}),
+      };
     }
   } finally {
     // Release the stream lock first (this also rejects a still-pending read).
