@@ -1,8 +1,120 @@
 import { z } from "zod";
-import { Agent, tool, type Model, type Tool } from "@openai/agents";
+import { Agent, run, tool, type Model, type Tool } from "@openai/agents";
 import { makeHandlers, type ServerDeps, type ReportStats, type ToolHandlers } from "./tools-core.js";
+import type { GroupRunOutcome, TokenUsage } from "./group-runner.js";
 
 export type { ServerDeps, ReportStats };
+
+// ── Per-group execution ────────────────────────────────────────────────────────
+
+// Mirrors the Anthropic runner's pre-commit turn timeout. The run stops at the
+// commit itself (stopAtToolNames), so no separate post-commit wait is needed.
+const TURN_TIMEOUT_MS = 30_000;
+
+/**
+ * One agent run for one key group. Never throws: model/network errors, max-turn
+ * exhaustion and stalls come back as `failure` so the caller can retry the
+ * group (runGroupWithRetry) instead of the whole run crashing. Success itself
+ * is decided by the server-side commit signal, not by this return value.
+ */
+export async function runOpenAIGroup(opts: {
+  model: string | Model;
+  systemPrompt: string;
+  group: object;
+  commitTool: Tool;
+  quiet: boolean;
+  turnTimeoutMs?: number;
+}): Promise<GroupRunOutcome> {
+  const turnTimeoutMs = opts.turnTimeoutMs ?? TURN_TIMEOUT_MS;
+  const agent = makeGroupAgent({
+    model: opts.model,
+    systemPrompt: opts.systemPrompt,
+    commitTool: opts.commitTool,
+  });
+
+  const prompt = `Translate this group:\n\n${JSON.stringify(opts.group, null, 2)}`;
+  const out = opts.quiet ? () => {} : (s: string) => process.stdout.write(s);
+  const usage: TokenUsage = { inputTokens: 0, outputTokens: 0 };
+
+  // Aborting cancels the in-flight model request, so a stalled run can never
+  // keep going (and commit late) underneath the next group.
+  const abortController = new AbortController();
+  let streamedResult: Awaited<ReturnType<typeof run>> | undefined;
+  let reader: ReadableStreamDefaultReader<unknown> | undefined;
+  let timedOut = false;
+  let commitCalled = false;
+  let failure: string | null = null;
+
+  try {
+    streamedResult = await run(agent, prompt, {
+      stream: true,
+      maxTurns: 5,
+      signal: abortController.signal,
+    });
+    reader = (streamedResult.toStream() as ReadableStream<unknown>).getReader();
+
+    while (true) {
+      let timeoutId: ReturnType<typeof setTimeout> | undefined;
+      let next: { done: boolean; value?: unknown };
+      try {
+        next = await Promise.race([
+          reader.read(),
+          new Promise<never>((_, reject) => {
+            timeoutId = setTimeout(() => reject(new Error("agent turn timeout")), turnTimeoutMs);
+          }),
+        ]);
+      } finally {
+        if (timeoutId !== undefined) clearTimeout(timeoutId);
+      }
+      if (next.done) break;
+
+      const event = next.value as { type: string; item?: { type: string; rawItem: unknown } };
+      if (event.type !== "run_item_stream_event" || !event.item) continue;
+      const item = event.item;
+      if (item.type === "tool_call_item") {
+        const call = item.rawItem as { name?: string };
+        if (call.name) out(`  → [tool] ${call.name}\n`);
+        if (call.name === "commit_bundle") commitCalled = true;
+      } else if (item.type === "message_output_item") {
+        const content = (item.rawItem as { content?: Array<{ type: string; text?: string }> }).content ?? [];
+        for (const block of content) {
+          if (block.type === "output_text" && block.text) out(block.text);
+        }
+      }
+    }
+
+    if (!commitCalled) failure = "agent finished without calling commit_bundle";
+  } catch (e) {
+    const message = (e as Error).message ?? String(e);
+    if (message === "agent turn timeout") {
+      timedOut = true;
+      process.stderr.write(`  [agent turn timed out after ${turnTimeoutMs / 1000}s]\n`);
+      failure = `turn timed out after ${turnTimeoutMs / 1000}s without commit_bundle`;
+    } else {
+      failure = message;
+    }
+  } finally {
+    // Release the stream lock first (this also rejects a still-pending read).
+    // @openai/agents 0.0.11 cancels the result stream from an async abort
+    // listener, and that cancel throws — from an event listener, crashing the
+    // process — if the stream is still locked or has already errored. A run
+    // that finished or errored has no request in flight, so only a timeout
+    // needs the abort.
+    try {
+      reader?.releaseLock();
+    } catch {
+      /* already released */
+    }
+    if (timedOut && !streamedResult?.error) abortController.abort();
+  }
+
+  // Tokens spent on a failed attempt still count toward the run's usage.
+  for (const r of (streamedResult as any)?.rawResponses ?? []) {
+    usage.inputTokens += r.usage?.inputTokens ?? 0;
+    usage.outputTokens += r.usage?.outputTokens ?? 0;
+  }
+  return { usage, failure };
+}
 
 // ── Per-group agent ────────────────────────────────────────────────────────────
 

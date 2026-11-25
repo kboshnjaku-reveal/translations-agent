@@ -235,9 +235,9 @@ After a run, the CLI prints a report showing:
 - Failed key groups (if any) — groups that never committed, with the reason.
 - Token usage for this run and cumulative totals.
 
-### Failed key groups (Anthropic provider)
+### Failed key groups
 
-On the Anthropic provider, each key group is attempted up to two times. If a group still fails to commit (agent stall, SDK error, per-turn timeout), the run never silently drops it. Instead it:
+On every provider (OpenAI, Anthropic, Anthropic via Bedrock), each key group is attempted up to two times. If a group still fails to commit (agent stall, API/network error such as a rate limit, per-turn timeout), the run never silently drops it and does not crash. Instead it:
 
 - lists the group under a `FAILED (not translated)` section in the report (a `failedGroups` array in `--json` mode),
 - keeps the checkpoint, so the next run retries only the failed groups,

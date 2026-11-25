@@ -9,15 +9,14 @@ import { ensureCleanGitState, detectChangedKeys, isGitRepo, getHeadSha } from ".
 import { loadCheckpoint, saveCheckpoint, deleteCheckpoint, isCheckpointValid, digestContents, type Checkpoint } from "../lib/checkpoint.js";
 import { buildWorkQueue } from "./work-queue.js";
 import { buildGroupSystemPrompt } from "./system-prompt.js";
-import { buildOpenAITools, makeGroupAgent } from "./tools-openai.js";
+import { buildOpenAITools, runOpenAIGroup } from "./tools-openai.js";
 import { buildAnthropicServer } from "./tools-anthropic.js";
+import { runGroupWithRetry, type GroupRunOutcome, type TokenUsage } from "./group-runner.js";
 import { writeHtmlReport } from "./html-report.js";
 import type { HtmlWebSearchEvent, ReportStats, KeyGroupResponse } from "./tools-core.js";
 import { buildGlossary, mergeWithSeed, findExactMatch, type GlossaryEntry } from "../lib/glossary.js";
 import { runBatchWebSearch } from "./web-search-batch.js";
 import { runAnthropicBatchWebSearch } from "./anthropic-web-search-batch.js";
-
-type TokenUsage = { inputTokens: number; outputTokens: number };
 
 // Resolved once at module load so both dev (tsx agent/index.ts) and prod
 // (dist/agent/index.js) walk up to the correct asset root: repo-root in dev,
@@ -172,60 +171,8 @@ async function askPermission(): Promise<boolean> {
   return answer.trim().toLowerCase() === "y" || answer.trim().toLowerCase() === "yes";
 }
 
-// ── OpenAI per-group execution ─────────────────────────────────────────────────
-
-async function runOpenAIGroup(opts: {
-  model: string;
-  systemPrompt: string;
-  group: object;
-  commitTool: import("@openai/agents").Tool;
-  quiet: boolean;
-}): Promise<TokenUsage> {
-  const { run } = await import("@openai/agents");
-
-  const agent = makeGroupAgent({
-    model: opts.model,
-    systemPrompt: opts.systemPrompt,
-    commitTool: opts.commitTool,
-  });
-
-  const prompt = `Translate this group:\n\n${JSON.stringify(opts.group, null, 2)}`;
-  const streamedResult = await run(agent, prompt, { stream: true, maxTurns: 5 });
-
-  const out = opts.quiet ? () => {} : (s: string) => process.stdout.write(s);
-
-  for await (const event of streamedResult) {
-    if (event.type === "run_item_stream_event") {
-      const item = event.item;
-      if (item.type === "tool_call_item") {
-        const call = item.rawItem as { name?: string };
-        if (call.name) out(`  → [tool] ${call.name}\n`);
-      } else if (item.type === "message_output_item") {
-        const content = (item.rawItem as { content?: Array<{ type: string; text?: string }> }).content ?? [];
-        for (const block of content) {
-          if (block.type === "output_text" && block.text) out(block.text);
-        }
-      }
-    }
-  }
-
-  const usage: TokenUsage = { inputTokens: 0, outputTokens: 0 };
-  for (const r of (streamedResult as any).rawResponses ?? []) {
-    usage.inputTokens += r.usage?.inputTokens ?? 0;
-    usage.outputTokens += r.usage?.outputTokens ?? 0;
-  }
-  return usage;
-}
-
 // ── Anthropic per-group execution ──────────────────────────────────────────────
-
-type GroupRunOutcome = {
-  usage: TokenUsage;
-  // Reason the session ended without a (visible) successful commit; null when
-  // the run looked healthy. The outer loop decides actual success from the
-  // server-side onGroupCommitted signal, not from this field.
-  failure: string | null;
-};
+// (The OpenAI equivalent, runOpenAIGroup, lives in tools-openai.ts.)
 
 async function runAnthropicGroup(opts: {
   model: string;
@@ -662,96 +609,74 @@ async function main() {
   const groupSystemPrompt = await buildGroupSystemPrompt({ webValidationEnabled: cli.webValidate });
   const tokenUsage: TokenUsage = { inputTokens: 0, outputTokens: 0 };
 
+  // Provider-specific: how one agent attempt at one group runs. Everything
+  // else (glossary bypass, retry, failure tracking) is shared below, so every
+  // provider handles failures identically (invariant 10).
+  let handlers: ReturnType<typeof buildOpenAITools>["handlers"];
+  let runAttempt: (group: object) => Promise<GroupRunOutcome>;
   if (provider === "openai") {
-    const { handlers, commitTool } = buildOpenAITools(commonDeps);
-    let groupNum = 0;
-    while (true) {
-      const { group } = JSON.parse(await handlers.nextKeyGroup()) as { group: (KeyGroupResponse & { newValue: string }) | null };
-      if (!group) break;
-      groupNum++;
-
-      if (glossary.length > 0) {
-        const preResolved = resolveGroupFromGlossary(group, group.newValue, glossary);
-        if (preResolved) {
-          info(`  [group ${groupNum}/${groupCount}] glossary bypass (${preResolved.length} locale(s))`);
-          for (const r of preResolved) commonDeps.resolvedFromGlossary!.add(r.taskId);
-          await handlers.commitBundle({
-            bundleId: group.bundleId,
-            updates: preResolved.map((r) => ({
-              targetLocale: r.targetLocale,
-              keyPath: group.keyPath,
-              value: r.value,
-              needsReview: false,
-            })),
-          });
-          continue;
-        }
-      }
-
-      info(`  [group ${groupNum}/${groupCount}] translating…`);
-      const usage = await runOpenAIGroup({ model, systemPrompt: groupSystemPrompt, group, commitTool, quiet: cli.json });
-      tokenUsage.inputTokens += usage.inputTokens;
-      tokenUsage.outputTokens += usage.outputTokens;
-    }
-    info(`\n→ Running deferred web searches…`);
-    await handlers.flushWebSearches();
-    info(`→ Building report…`);
-    await handlers.emitReport();
+    const built = buildOpenAITools(commonDeps);
+    handlers = built.handlers;
+    runAttempt = (group) =>
+      runOpenAIGroup({ model, systemPrompt: groupSystemPrompt, group, commitTool: built.commitTool, quiet: cli.json });
   } else {
-    const { makeServer, handlers } = buildAnthropicServer(commonDeps);
-    const GROUP_MAX_ATTEMPTS = 2;
-    let groupNum = 0;
-    while (true) {
-      const { group } = JSON.parse(await handlers.nextKeyGroup()) as { group: (KeyGroupResponse & { newValue: string }) | null };
-      if (!group) break;
-      groupNum++;
+    const built = buildAnthropicServer(commonDeps);
+    handlers = built.handlers;
+    runAttempt = (group) =>
+      runAnthropicGroup({ model, systemPrompt: groupSystemPrompt, group, makeServer: built.makeServer, quiet: cli.json });
+  }
 
-      if (glossary.length > 0) {
-        const preResolved = resolveGroupFromGlossary(group, group.newValue, glossary);
-        if (preResolved) {
-          info(`  [group ${groupNum}/${groupCount}] glossary bypass (${preResolved.length} locale(s))`);
-          for (const r of preResolved) commonDeps.resolvedFromGlossary!.add(r.taskId);
-          await handlers.commitBundle({
-            bundleId: group.bundleId,
-            updates: preResolved.map((r) => ({
-              targetLocale: r.targetLocale,
-              keyPath: group.keyPath,
-              value: r.value,
-              needsReview: false,
-            })),
-          });
-          continue;
-        }
-      }
+  let groupNum = 0;
+  while (true) {
+    const { group } = JSON.parse(await handlers.nextKeyGroup()) as { group: (KeyGroupResponse & { newValue: string }) | null };
+    if (!group) break;
+    groupNum++;
 
-      info(`  [group ${groupNum}/${groupCount}] translating…`);
-      const groupKey = `${group.bundleId}::${group.keyPath}`;
-      let lastFailure = "agent finished without calling commit_bundle";
-      for (let attempt = 1; attempt <= GROUP_MAX_ATTEMPTS; attempt++) {
-        if (attempt > 1) {
-          info(`  [group ${groupNum}/${groupCount}] retrying (attempt ${attempt}/${GROUP_MAX_ATTEMPTS})…`);
-        }
-        const { usage, failure } = await runAnthropicGroup({ model, systemPrompt: groupSystemPrompt, group, makeServer, quiet: cli.json });
-        tokenUsage.inputTokens += usage.inputTokens;
-        tokenUsage.outputTokens += usage.outputTokens;
-        if (committedGroups.has(groupKey)) break;
-        lastFailure = failure ?? lastFailure;
-        info(`  [group ${groupNum}/${groupCount}] attempt ${attempt}/${GROUP_MAX_ATTEMPTS} failed: ${lastFailure}`);
-      }
-      if (!committedGroups.has(groupKey)) {
-        failedGroups.push({
+    if (glossary.length > 0) {
+      const preResolved = resolveGroupFromGlossary(group, group.newValue, glossary);
+      if (preResolved) {
+        info(`  [group ${groupNum}/${groupCount}] glossary bypass (${preResolved.length} locale(s))`);
+        for (const r of preResolved) commonDeps.resolvedFromGlossary!.add(r.taskId);
+        await handlers.commitBundle({
           bundleId: group.bundleId,
-          keyPath: group.keyPath,
-          locales: group.locales.map((l) => l.targetLocale),
-          reason: lastFailure,
+          updates: preResolved.map((r) => ({
+            targetLocale: r.targetLocale,
+            keyPath: group.keyPath,
+            value: r.value,
+            needsReview: false,
+          })),
         });
+        continue;
       }
     }
-    info(`\n→ Running deferred web searches…`);
-    await handlers.flushWebSearches();
-    info(`→ Building report…`);
-    await handlers.emitReport();
+
+    info(`  [group ${groupNum}/${groupCount}] translating…`);
+    const result = await runGroupWithRetry({
+      groupKey: `${group.bundleId}::${group.keyPath}`,
+      committedGroups,
+      runAttempt: () => runAttempt(group),
+      onAttemptFailed: (attempt, maxAttempts, reason) => {
+        info(`  [group ${groupNum}/${groupCount}] attempt ${attempt}/${maxAttempts} failed: ${reason}`);
+        if (attempt < maxAttempts) {
+          info(`  [group ${groupNum}/${groupCount}] retrying (attempt ${attempt + 1}/${maxAttempts})…`);
+        }
+      },
+    });
+    tokenUsage.inputTokens += result.usage.inputTokens;
+    tokenUsage.outputTokens += result.usage.outputTokens;
+    if (!result.committed) {
+      failedGroups.push({
+        bundleId: group.bundleId,
+        keyPath: group.keyPath,
+        locales: group.locales.map((l) => l.targetLocale),
+        reason: result.failure ?? "agent finished without calling commit_bundle",
+      });
+    }
   }
+  info(`\n→ Running deferred web searches…`);
+  await handlers.flushWebSearches();
+  info(`→ Building report…`);
+  await handlers.emitReport();
 
   if (finalReport) {
     const report: ReportStats = finalReport;
