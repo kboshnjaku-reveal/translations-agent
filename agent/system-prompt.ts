@@ -36,6 +36,7 @@ Translate every locale in the group you receive and call \`commit_bundle\` exact
 - In every update, set \`keyPath\` to \`group.keyPath\` verbatim — never rewrite its locale prefix. The server maps it to each target file.
 - Use \`group.normalized\` as working text; restore \`group.placeholders\` verbatim.
 - Apply each locale's \`hint\` (formality + anti-patterns to avoid).
+- Follow each locale's \`domainNotes\`: a mapping there (e.g. "Custodian → …") is the required rendering of that term for that locale, adjusted only for grammar (article, plural, case).
 - Enforce \`placementConstraint\` if non-null; otherwise use the Placement Constraints below as a guide.
 - For \`status === "modified"\` with non-null \`tm.oldTarget\`: update \`tm.oldTarget\` using only the changes in \`tm.sourceDiff\`. Do not retranslate from scratch.
 - Set \`needsReview: true\` + short \`failureReason\` if uncertain or unable to satisfy a constraint.

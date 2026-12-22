@@ -133,6 +133,8 @@ export type EnrichedLocale = {
   taskId: string;
   targetLocale: string;
   hint: string;
+  /** Locale's eDiscovery terminology from locale-rules.json (e.g. "Custodian → …"), sent in full. */
+  domainNotes: string[];
   placementConstraint: unknown | null;
   tm: { oldTarget: string | null; sourceDiff: string | null };
 };
@@ -388,6 +390,9 @@ export function makeHandlers(deps: ServerDeps): ToolHandlers {
           taskId: m.taskId,
           targetLocale: m.targetLocale,
           hint: buildHint(rules),
+          domainNotes: Array.isArray(rules.domainNotes)
+            ? (rules.domainNotes as unknown[]).filter((n): n is string => typeof n === "string")
+            : [],
           placementConstraint: placementRule ?? null,
           tm,
         };
